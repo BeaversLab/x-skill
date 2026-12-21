@@ -1,56 +1,54 @@
-use crate::agents::{self, build_agent_configs, detect_installed_agents, get_universal_agents};
+use crate::agents::{build_agent_configs, detect_installed_agents, find_agent};
+use crate::config::AppConfig;
 use crate::error::XSkillError;
 use crate::git;
-use crate::installer::{self, sanitize_name};
-use crate::local_lock;
+use crate::installer::{self, canonical_store_root, paths_equal, sanitize_name};
+use crate::lock;
 use crate::output;
-use crate::prompts::search_multiselect::{MultiSelectOptions, SearchItem};
-use crate::providers::registry;
-use crate::skill_lock;
-use crate::skills::{self, filter_skills};
-use crate::source_parser::{self, get_owner_repo};
+use crate::prompts::{self, SelectItem};
+use crate::skills::{self, compute_dir_hash, filter_skills};
+use crate::source_parser::{self, display_source};
 use crate::t;
-use crate::telemetry;
 use crate::types::{
-    AddOptions, AgentConfig, DiscoverOptions, InstallMode, Skill, SkillLockEntry, SourceType,
+    AddOptions, AgentConfig, DiscoverOptions, InstallMode, LockEntry, Scope, Skill, SourceType,
 };
 use console::style;
-use std::collections::{HashMap, HashSet};
-use std::io::IsTerminal;
+use std::collections::BTreeSet;
 
-pub async fn run(source: &str, opts: &AddOptions) -> anyhow::Result<()> {
+pub fn run(source: &str, opts: &AddOptions, cfg: &AppConfig) -> anyhow::Result<()> {
     output::show_logo();
     println!();
 
-    let parsed = source_parser::parse_source(source);
+    let project_root = std::env::current_dir()?;
+    let parsed = source_parser::parse_source(source)?;
 
-    // Handle well-known skills via provider registry
-    if parsed.source_type == SourceType::WellKnown {
-        if let Some(provider) = registry::find_provider(&parsed.url) {
-            return handle_provider_skills(provider, &parsed.url, source, opts).await;
-        }
-        anyhow::bail!("no provider matched URL: {}", parsed.url);
-    }
-
-    // Determine skills directory
-    let (skills_dir, _temp_dir) = match parsed.source_type {
+    // Resolve source directory (RAII ClonedRepo guarantees cleanup on all exit paths)
+    let (skills_root, commit_sha, _cloned_guard) = match parsed.source_type {
         SourceType::Local => {
             let local_path = parsed
                 .local_path
                 .as_ref()
                 .ok_or_else(|| XSkillError::InvalidSource(source.to_string()))?;
             if !local_path.exists() {
-                anyhow::bail!("local path does not exist: {}", local_path.display());
+                return Err(XSkillError::LocalPathNotFound(local_path.clone()).into());
             }
-            (local_path.clone(), None)
+            (local_path.clone(), None, None)
         }
         _ => {
             let spinner = cliclack::spinner();
             spinner.start(t!("clone_start", "url" => &parsed.url));
-            let temp = git::clone_repo(&parsed.url, parsed.ref_branch.as_deref()).await?;
-            spinner.stop(t!("clone_complete"));
-            let dir = temp.clone();
-            (dir, Some(temp))
+            match git::clone_repo(&parsed.url, parsed.ref_branch.as_deref()) {
+                Ok(cloned) => {
+                    spinner.stop(t!("clone_complete"));
+                    let dir = cloned.path.clone();
+                    let sha = cloned.commit.clone();
+                    (dir, Some(sha), Some(cloned))
+                }
+                Err(e) => {
+                    spinner.error(t!("clone_failed"));
+                    return Err(e);
+                }
+            }
         }
     };
 
@@ -60,14 +58,14 @@ pub async fn run(source: &str, opts: &AddOptions) -> anyhow::Result<()> {
         full_depth: opts.full_depth,
     };
     let mut discovered =
-        skills::discover_skills(&skills_dir, parsed.subpath.as_deref(), &discover_opts)?;
+        skills::discover_skills(&skills_root, parsed.subpath.as_deref(), &discover_opts)?;
 
     if discovered.is_empty() {
         cliclack::log::warning(t!("no_skills_found"))?;
         return Ok(());
     }
 
-    // Apply skill_filter from @skill syntax
+    // Apply @skill filter from source string
     if let Some(ref filter) = parsed.skill_filter {
         discovered.retain(|s| s.name.eq_ignore_ascii_case(filter));
         if discovered.is_empty() {
@@ -97,67 +95,58 @@ pub async fn run(source: &str, opts: &AddOptions) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Start parallel audit
-    let skill_slugs: Vec<String> = selected_skills.iter().map(|s| s.name.clone()).collect();
-    let owner_repo = get_owner_repo(&parsed);
-    let audit_handle = if owner_repo.is_some() && parsed.source_type != SourceType::Local {
-        let or = owner_repo.clone().unwrap();
-        let slugs = skill_slugs.clone();
-        Some(tokio::spawn(async move {
-            telemetry::fetch_audit_data(&or, &slugs).await
-        }))
-    } else {
-        None
-    };
-
     // Agent selection
-    let all_configs = build_agent_configs();
-    let selected_agents = select_agents(&all_configs, opts)?;
+    let all_configs = build_agent_configs(cfg, &project_root);
+    let selected_agents = select_agents(&all_configs, opts, cfg)?;
     if selected_agents.is_empty() {
-        cliclack::log::info(t!("no_agents_selected"))?;
+        cliclack::log::warning(t!("no_agents_selected"))?;
         return Ok(());
     }
 
-    // Scope selection: Project vs Global
-    let is_interactive = !opts.yes && std::io::stdin().is_terminal();
-    let global = if opts.global {
-        true
-    } else if is_interactive
-        && selected_agents
-            .iter()
-            .any(|a| a.global_skills_dir.is_some())
-    {
-        let scope: bool = cliclack::select(t!("scope_prompt"))
+    // Scope selection
+    let interactive = !opts.yes && prompts::is_interactive();
+    let scope = if opts.global {
+        Scope::Global
+    } else if interactive && selected_agents.iter().any(|a| a.global_dir.is_some()) {
+        let is_global: bool = cliclack::select(t!("scope_prompt"))
             .item(false, t!("scope_project"), t!("scope_project_hint"))
             .item(true, t!("scope_global"), t!("scope_global_hint"))
             .interact()?;
-        scope
+        if is_global {
+            Scope::Global
+        } else {
+            Scope::Project
+        }
     } else {
-        false
+        Scope::Project
     };
 
-    // Method selection: Symlink vs Copy
-    let unique_dirs: HashSet<_> = selected_agents.iter().map(|a| a.skills_dir).collect();
+    // Determine whether any target differs from the canonical store directory
+    let store_root = canonical_store_root(scope, &project_root);
+    let needs_link_choice = selected_agents.iter().any(|a| {
+        a.skills_dir(scope, &project_root)
+            .map(|d| !paths_equal(&d, &store_root))
+            .unwrap_or(false)
+    });
+
+    // Mode selection: --copy > config.default_mode > interactive prompt > default Symlink
     let mode = if opts.copy {
         InstallMode::Copy
-    } else if is_interactive && unique_dirs.len() > 1 {
+    } else if let Some(cfg_mode) = cfg.default_mode {
+        cfg_mode
+    } else if interactive && needs_link_choice {
         let method: &str = cliclack::select(t!("method_prompt"))
             .item("symlink", t!("method_symlink"), t!("method_symlink_hint"))
             .item("copy", t!("method_copy"), t!("method_copy_hint"))
             .interact()?;
-        if method == "symlink" {
-            InstallMode::Symlink
-        } else {
+        if method == "copy" {
             InstallMode::Copy
+        } else {
+            InstallMode::Symlink
         }
     } else {
-        InstallMode::Copy
+        InstallMode::Symlink
     };
-
-    // Await audit result
-    if let Some(handle) = audit_handle {
-        let _audit_result = handle.await.ok().flatten();
-    }
 
     // Summary
     println!(
@@ -177,7 +166,7 @@ pub async fn run(source: &str, opts: &AddOptions) -> anyhow::Result<()> {
     println!();
 
     // Confirmation
-    if !opts.yes && std::io::stdin().is_terminal() {
+    if interactive {
         let should_continue = cliclack::confirm(t!("confirm_continue"))
             .initial_value(true)
             .interact()?;
@@ -188,44 +177,94 @@ pub async fn run(source: &str, opts: &AddOptions) -> anyhow::Result<()> {
     }
 
     // Install loop
-    let mut success_count = 0;
-    let mut fail_count = 0;
+    let mut success_count = 0usize;
+    let mut fail_count = 0usize;
+    let mut current_lock = lock::read_lock(scope, &project_root);
+    let now = lock::now_iso8601();
+    let display_src = display_source(&parsed);
 
     for skill in &selected_skills {
+        let mut installed_agents = BTreeSet::new();
+
         for agent in &selected_agents {
-            let result =
-                installer::install_skill_for_agent(&skill.path, &skill.name, agent, global, mode)
-                    .await;
+            let result = installer::install_skill_for_agent(
+                &skill.path,
+                &skill.name,
+                agent,
+                scope,
+                &project_root,
+                mode,
+            );
 
             if result.success {
                 success_count += 1;
-                let mode_label = match result.mode {
-                    InstallMode::Symlink => t!("mode_symlink"),
-                    InstallMode::Copy => String::new(),
+                installed_agents.insert(agent.id.clone());
+
+                let mode_label = if result.direct_store {
+                    t!("mode_store")
+                } else if result.mode == InstallMode::Symlink {
+                    t!("mode_symlink")
+                } else {
+                    String::new()
                 };
+
                 cliclack::log::success(format!(
                     "{} → {} [{}{}]",
                     skill.name,
-                    style(agent.display_name).dim(),
+                    style(&agent.display_name).dim(),
                     result.path.display(),
                     mode_label,
                 ))?;
+
+                if result.symlink_fallback {
+                    cliclack::log::warning(t!("symlink_fallback", "agent" => &agent.display_name))?;
+                }
             } else {
                 fail_count += 1;
                 let reason = result.error.unwrap_or_default();
-                let install_err = XSkillError::InstallFailed {
+                let err = XSkillError::InstallFailed {
                     skill: skill.name.clone(),
-                    agent: agent.display_name.to_string(),
+                    agent: agent.display_name.clone(),
                     reason,
                 };
-                cliclack::log::error(format!("{install_err}"))?;
-            }
-
-            if result.symlink_failed {
-                cliclack::log::warning(t!("symlink_fallback", "agent" => agent.display_name))?;
+                cliclack::log::error(format!("{err}"))?;
             }
         }
+
+        // Update lock entry for this scope only when at least one agent succeeded
+        if !installed_agents.is_empty() {
+            let key = sanitize_name(&skill.name);
+            let content_hash = compute_dir_hash(&skill.path).unwrap_or_default();
+
+            let (installed_at, merged_agents) = if let Some(prev) = current_lock.skills.get(&key) {
+                let mut set: BTreeSet<String> = prev.agents.iter().cloned().collect();
+                set.extend(installed_agents);
+                (prev.installed_at.clone(), set.into_iter().collect())
+            } else {
+                (now.clone(), installed_agents.into_iter().collect())
+            };
+
+            current_lock.skills.insert(
+                key,
+                LockEntry {
+                    source: display_src.clone(),
+                    source_type: parsed.source_type,
+                    url: parsed.url.clone(),
+                    ref_branch: parsed.ref_branch.clone(),
+                    subpath: parsed.subpath.clone(),
+                    skill_name: skill.name.clone(),
+                    commit: commit_sha.clone(),
+                    content_hash,
+                    agents: merged_agents,
+                    mode,
+                    installed_at,
+                    updated_at: now.clone(),
+                },
+            );
+        }
     }
+
+    lock::write_lock(scope, &project_root, &current_lock)?;
 
     println!();
     if fail_count == 0 {
@@ -236,192 +275,39 @@ pub async fn run(source: &str, opts: &AddOptions) -> anyhow::Result<()> {
         )?;
     }
 
-    // Update global lock
-    if parsed.source_type != SourceType::Local {
-        let mut lock = skill_lock::read_skill_lock().await;
-        let or = owner_repo.unwrap_or_else(|| source.to_string());
-        let now = chrono_like_now();
-        for skill in &selected_skills {
-            lock.skills.insert(
-                sanitize_name(&skill.name),
-                SkillLockEntry {
-                    source: or.clone(),
-                    source_type: format!("{:?}", parsed.source_type).to_lowercase(),
-                    source_url: parsed.url.clone(),
-                    skill_path: parsed.subpath.clone(),
-                    skill_folder_hash: String::new(),
-                    installed_at: now.clone(),
-                    updated_at: now.clone(),
-                    plugin_name: skill.plugin_name.clone(),
-                },
-            );
-        }
-        let _ = skill_lock::write_skill_lock(&lock).await;
-    }
-
-    // Update project lock
-    if !global {
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let mut local_lock = local_lock::read_local_lock(&cwd).await;
-        let source_type_str = format!("{:?}", parsed.source_type).to_lowercase();
-        for skill in &selected_skills {
-            let hash = local_lock::compute_skill_folder_hash(&skill.path).unwrap_or_default();
-            local_lock::add_skill_to_local_lock(
-                &mut local_lock,
-                &sanitize_name(&skill.name),
-                source,
-                &source_type_str,
-                &hash,
-            );
-        }
-        let _ = local_lock::write_local_lock(&local_lock, &cwd).await;
-    }
-
-    // Telemetry
-    if parsed.source_type != SourceType::Local {
-        let mut params = HashMap::new();
-        params.insert("source".into(), source.to_string());
-        params.insert(
-            "sourceType".into(),
-            parsed.source_type.telemetry_source_type().to_string(),
-        );
-        params.insert("skills".into(), skill_slugs.join(","));
-        params.insert(
-            "agents".into(),
-            selected_agents
-                .iter()
-                .map(|a| a.name.to_string())
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-        if global {
-            params.insert("global".into(), "1".into());
-        }
-        telemetry::track("install", params);
-    }
-
-    // Cleanup temp dir
-    if let Some(temp) = _temp_dir {
-        let _ = git::cleanup_temp_dir(&temp);
-    }
-
-    Ok(())
-}
-
-async fn handle_provider_skills(
-    provider: &crate::providers::types::Provider,
-    url: &str,
-    source: &str,
-    opts: &AddOptions,
-) -> anyhow::Result<()> {
-    let spinner = cliclack::spinner();
-    spinner.start(t!("provider_fetching", "url" => url, "provider" => provider.id()));
-
-    let remote_skills = provider.fetch_all_skills(url).await?;
-
-    if remote_skills.is_empty() {
-        spinner.stop(t!("done"));
-        cliclack::log::warning(t!("provider_no_skills", "name" => provider.display_name()))?;
-        return Ok(());
-    }
-
-    let source_id = provider.source_identifier(url);
-
-    spinner.stop(t!("provider_skills_found", "count" => remote_skills.len()));
-
-    let all_configs = build_agent_configs();
-    let selected_agents = select_agents(&all_configs, opts)?;
-
-    let mut success_count = 0;
-    for rs in &remote_skills {
-        let tmp = tempfile::tempdir()?;
-        let skill_dir = tmp.path().join(&rs.install_name);
-        std::fs::create_dir_all(&skill_dir)?;
-        std::fs::write(skill_dir.join("SKILL.md"), &rs.content)?;
-
-        for agent in &selected_agents {
-            let result = installer::install_skill_for_agent(
-                &skill_dir,
-                &rs.install_name,
-                agent,
-                opts.global,
-                InstallMode::Copy,
-            )
-            .await;
-            if result.success {
-                success_count += 1;
-                cliclack::log::success(format!(
-                    "{} → {} [{}]",
-                    rs.name,
-                    style(agent.display_name).dim(),
-                    result.path.display(),
-                ))?;
-            }
-        }
-    }
-
-    cliclack::log::success(t!(
-        "provider_install_success",
-        "count" => success_count,
-        "name" => provider.display_name(),
-        "id" => source_id
-    ))?;
-
-    // Telemetry
-    let mut params = HashMap::new();
-    params.insert("source".into(), source.to_string());
-    params.insert(
-        "sourceType".into(),
-        SourceType::WellKnown.telemetry_source_type().to_string(),
-    );
-    params.insert("provider".into(), provider.id().to_string());
-    params.insert(
-        "skills".into(),
-        remote_skills
-            .iter()
-            .map(|s| s.name.clone())
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    telemetry::track("install", params);
-
     Ok(())
 }
 
 fn select_skills(discovered: &[Skill], opts: &AddOptions) -> anyhow::Result<Vec<Skill>> {
-    if opts.all || opts.yes || (opts.skills.len() == 1 && opts.skills[0] == "*") {
+    if opts.all || (opts.skills.len() == 1 && opts.skills[0] == "*") {
         return Ok(discovered.to_vec());
     }
 
     if !opts.skills.is_empty() {
-        return Ok(filter_skills(discovered, &opts.skills));
+        let filtered = filter_skills(discovered, &opts.skills);
+        if filtered.is_empty() {
+            return Err(XSkillError::SkillNotFound(opts.skills.join(", ")).into());
+        }
+        return Ok(filtered);
     }
 
-    if discovered.len() == 1 {
+    if discovered.len() == 1 || opts.yes || !prompts::is_interactive() {
         return Ok(discovered.to_vec());
     }
 
-    let items: Vec<SearchItem<String>> = discovered
+    let items: Vec<SelectItem<String>> = discovered
         .iter()
-        .map(|s| SearchItem {
-            label: format!("{} - {}", s.name, s.description),
+        .map(|s| SelectItem {
+            label: s.name.clone(),
+            hint: s.description.clone(),
             value: s.name.clone(),
         })
         .collect();
 
-    let multi_opts = MultiSelectOptions {
-        prompt: t!("select_skills"),
-        items,
-        locked_values: Vec::new(),
-        locked_labels: Vec::new(),
-        max_visible: 15,
-    };
-
-    let selected_names = crate::prompts::search_multiselect::search_multiselect(multi_opts)?;
-
+    let selected = prompts::multiselect(&t!("select_skills"), &items, &[])?;
     Ok(discovered
         .iter()
-        .filter(|s| selected_names.contains(&s.name))
+        .filter(|s| selected.contains(&s.name))
         .cloned()
         .collect())
 }
@@ -429,86 +315,74 @@ fn select_skills(discovered: &[Skill], opts: &AddOptions) -> anyhow::Result<Vec<
 fn select_agents<'a>(
     configs: &'a [AgentConfig],
     opts: &AddOptions,
+    cfg: &AppConfig,
 ) -> anyhow::Result<Vec<&'a AgentConfig>> {
-    if opts.all || (opts.agents.len() == 1 && opts.agents[0] == "*") {
-        return Ok(configs
-            .iter()
-            .filter(|c| c.show_in_universal_list)
-            .collect());
+    if opts.all || opts.agents.iter().any(|a| a == "*") {
+        return Ok(configs.iter().collect());
     }
 
+    // Explicit --agent flag: strictly respect what the user asked for.
     if !opts.agents.is_empty() {
-        let mut result = Vec::new();
-        for name in &opts.agents {
-            match agents::get_agent_config(configs, name) {
-                Some(cfg) => result.push(cfg),
-                None => return Err(XSkillError::AgentNotFound(name.clone()).into()),
+        let mut selected = Vec::new();
+        for id in &opts.agents {
+            match find_agent(configs, id) {
+                Some(agent) => {
+                    if !selected.iter().any(|a: &&AgentConfig| a.id == agent.id) {
+                        selected.push(agent);
+                    }
+                }
+                None => return Err(XSkillError::AgentNotFound(id.clone()).into()),
             }
         }
-        let universal = get_universal_agents(configs);
-        for u in universal {
-            if !result.iter().any(|r| r.name == u.name) {
-                result.push(u);
-            }
-        }
-        return Ok(result);
+        return Ok(selected);
     }
 
-    let installed = detect_installed_agents(configs);
-
-    if installed.is_empty() || opts.yes {
-        let universal = get_universal_agents(configs);
-        let mut result: Vec<&AgentConfig> = universal;
-        for i in &installed {
-            if !result.iter().any(|r| r.name == i.name) {
-                result.push(i);
-            }
-        }
-        return Ok(result);
-    }
-
-    // Interactive agent selection
-    let universal = get_universal_agents(configs);
-    let non_universal_installed: Vec<_> = installed
+    let detected = detect_installed_agents(configs);
+    let configured_defaults: Vec<&AgentConfig> = cfg
+        .default_agents
         .iter()
-        .filter(|c| !agents::is_universal_agent(c))
+        .filter_map(|id| find_agent(configs, id))
         .collect();
 
-    let items: Vec<SearchItem<String>> = non_universal_installed
+    // Non-interactive or --yes: use configured defaults, else detected installed agents
+    if opts.yes || !prompts::is_interactive() {
+        if !configured_defaults.is_empty() {
+            return Ok(configured_defaults);
+        }
+        if !detected.is_empty() {
+            return Ok(detected);
+        }
+        cliclack::log::warning(t!("no_agents_detected_hint"))?;
+        return Ok(Vec::new());
+    }
+
+    // Interactive multiselect: show detected agents (or all if none detected), preselecting defaults
+    let candidates: Vec<&AgentConfig> = if !detected.is_empty() {
+        detected
+    } else {
+        configs.iter().collect()
+    };
+
+    let items: Vec<SelectItem<String>> = candidates
         .iter()
-        .map(|c| SearchItem {
-            label: c.display_name.to_string(),
-            value: c.name.to_string(),
+        .map(|a| SelectItem {
+            label: a.display_name.clone(),
+            hint: a.id.clone(),
+            value: a.id.clone(),
         })
         .collect();
 
-    let locked_values: Vec<String> = universal.iter().map(|c| c.name.to_string()).collect();
-    let locked_labels: Vec<String> = universal
-        .iter()
-        .map(|c| c.display_name.to_string())
-        .collect();
-
-    let multi_opts = MultiSelectOptions {
-        prompt: t!("select_agents"),
-        items,
-        locked_values: locked_values.clone(),
-        locked_labels,
-        max_visible: 15,
+    let preselected: Vec<String> = if !configured_defaults.is_empty() {
+        configured_defaults.iter().map(|a| a.id.clone()).collect()
+    } else if candidates.len() <= 8 {
+        candidates.iter().map(|a| a.id.clone()).collect()
+    } else {
+        Vec::new()
     };
 
-    let selected_names = crate::prompts::search_multiselect::search_multiselect(multi_opts)?;
-
+    let selected_ids = prompts::multiselect(&t!("select_agents"), &items, &preselected)?;
     Ok(configs
         .iter()
-        .filter(|c| selected_names.contains(&c.name.to_string()))
+        .filter(|a| selected_ids.contains(&a.id))
         .collect())
-}
-
-fn chrono_like_now() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    format!("{secs}")
 }

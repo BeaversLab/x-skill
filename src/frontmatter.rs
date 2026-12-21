@@ -9,17 +9,23 @@ pub struct SkillFrontmatter {
     pub metadata: Option<HashMap<String, serde_json::Value>>,
 }
 
-/// Extract YAML frontmatter from SKILL.md content.
-/// Returns (frontmatter, body) if found, or None if no valid frontmatter.
+/// Extract YAML frontmatter from SKILL.md content (supports both LF and CRLF).
+/// Returns `(frontmatter, body)` if valid frontmatter is present.
 pub fn extract_frontmatter(content: &str) -> Option<(SkillFrontmatter, String)> {
-    let trimmed = content.trim_start();
-    if !trimmed.starts_with("---") {
+    let normalized = content.replace("\r\n", "\n");
+    let trimmed = normalized.trim_start();
+    let rest = trimmed.strip_prefix("---\n")?;
+
+    // Find closing `---` on its own line (followed by `\n` or EOF).
+    let (yaml_str, body) = if let Some(idx) = rest.find("\n---\n") {
+        (&rest[..idx], &rest[idx + 5..])
+    } else if let Some(stripped) = rest.strip_suffix("\n---") {
+        (stripped, "")
+    } else if rest.trim() == "---" {
+        ("", "")
+    } else {
         return None;
-    }
-    let after_start = &trimmed[3..];
-    let end_idx = after_start.find("\n---")?;
-    let yaml_str = &after_start[..end_idx];
-    let body = &after_start[end_idx + 4..];
+    };
 
     let fm: SkillFrontmatter = serde_yml::from_str(yaml_str).ok()?;
     Some((fm, body.trim_start_matches('\n').to_string()))
@@ -36,6 +42,22 @@ mod tests {
         assert_eq!(fm.name.as_deref(), Some("my-skill"));
         assert_eq!(fm.description.as_deref(), Some("A test skill"));
         assert_eq!(body, "# Body");
+    }
+
+    #[test]
+    fn test_crlf_frontmatter() {
+        let input = "---\r\nname: win-skill\r\ndescription: CRLF test\r\n---\r\n# Win";
+        let (fm, body) = extract_frontmatter(input).unwrap();
+        assert_eq!(fm.name.as_deref(), Some("win-skill"));
+        assert_eq!(body, "# Win");
+    }
+
+    #[test]
+    fn test_closing_fence_at_eof() {
+        let input = "---\nname: eof-skill\ndescription: No body\n---";
+        let (fm, body) = extract_frontmatter(input).unwrap();
+        assert_eq!(fm.name.as_deref(), Some("eof-skill"));
+        assert_eq!(body, "");
     }
 
     #[test]

@@ -2,14 +2,14 @@ use std::path::PathBuf;
 
 #[derive(Debug, thiserror::Error)]
 pub enum XSkillError {
-    #[error("git clone failed for {url}")]
-    GitClone {
-        url: String,
-        #[source]
-        source: git2::Error,
-        is_timeout: bool,
-        is_auth: bool,
-    },
+    #[error("git CLI is not installed or not in PATH; please install git to use remote sources")]
+    GitNotFound,
+
+    #[error("git command failed: {message}")]
+    GitFailed { message: String },
+
+    #[error("git command timed out after {secs}s")]
+    GitTimeout { secs: u64 },
 
     #[error("path traversal detected in: {0}")]
     PathTraversal(String),
@@ -17,11 +17,8 @@ pub enum XSkillError {
     #[error("invalid source: {0}")]
     InvalidSource(String),
 
-    #[error("lock file corrupted: {}", path.display())]
-    LockFileCorrupted { path: PathBuf },
-
-    #[error("well-known index validation failed: {reason}")]
-    WellKnownValidation { reason: String },
+    #[error("local path does not exist: {}", .0.display())]
+    LocalPathNotFound(PathBuf),
 
     #[error("skill not found: {0}")]
     SkillNotFound(String),

@@ -12,24 +12,39 @@ pub fn show_banner() {
     );
     println!();
     println!(
-        "  {}  {}  x-skill add <source>",
+        "  {}      {}  x-skill add <source>",
         style("add").green().bold(),
         t!("banner_add")
     );
     println!(
-        "  {}  {}  x-skill find [query]",
-        style("find").green().bold(),
-        t!("banner_find")
-    );
-    println!(
-        "  {}  {}  x-skill list",
+        "  {}     {}  x-skill list [-g] [--json]",
         style("list").green().bold(),
         t!("banner_list")
     );
     println!(
-        "  {}  {}  x-skill check",
+        "  {}   {}  x-skill remove [skill]",
+        style("remove").green().bold(),
+        t!("banner_remove")
+    );
+    println!(
+        "  {}    {}  x-skill check [-g]",
         style("check").green().bold(),
         t!("banner_check")
+    );
+    println!(
+        "  {}   {}  x-skill update [skill] [-g]",
+        style("update").green().bold(),
+        t!("banner_update")
+    );
+    println!(
+        "  {}  {}  x-skill install",
+        style("install").green().bold(),
+        t!("banner_install")
+    );
+    println!(
+        "  {}   {}  x-skill config",
+        style("config").green().bold(),
+        t!("banner_config")
     );
     println!();
     println!(
@@ -47,18 +62,4 @@ pub fn show_logo() {
   ██╔╝ ██╗      ███████║██║  ██╗██║███████╗███████╗
   ╚═╝  ╚═╝      ╚══════╝╚═╝  ╚═╝╚═╝╚══════╝╚══════╝"#;
     println!("{}", style(logo).dim());
-}
-
-#[allow(dead_code)]
-pub fn strip_logo(output: &str) -> String {
-    output
-        .lines()
-        .filter(|l| !l.contains("██") && !l.contains("╗") && !l.contains("╚"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-#[allow(dead_code)]
-pub fn has_logo(output: &str) -> bool {
-    output.contains("███████╗██╗  ██╗██╗██╗")
 }

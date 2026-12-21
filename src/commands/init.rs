@@ -1,21 +1,24 @@
+use crate::constants::SKILL_MD;
+use crate::installer::sanitize_name;
 use crate::t;
 use std::fs;
 
 pub fn run(name: Option<&str>) -> anyhow::Result<()> {
     let cwd = std::env::current_dir()?;
-    let skill_name = name.unwrap_or_else(|| {
+    let raw_name = name.unwrap_or_else(|| {
         cwd.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("my-skill")
     });
+    let skill_name = sanitize_name(raw_name);
 
     let skill_dir = if name.is_some() {
-        cwd.join(skill_name)
+        cwd.join(&skill_name)
     } else {
         cwd.clone()
     };
 
-    let skill_file = skill_dir.join(crate::constants::SKILL_MD);
+    let skill_file = skill_dir.join(SKILL_MD);
     if skill_file.exists() {
         anyhow::bail!("{}", t!("already_exists", "path" => skill_file.display()));
     }
@@ -27,7 +30,7 @@ pub fn run(name: Option<&str>) -> anyhow::Result<()> {
     let content = format!(
         r#"---
 name: {skill_name}
-description: A brief description of what this skill does
+description: A brief description of what this skill does and when to trigger it
 ---
 
 # {skill_name}

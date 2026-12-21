@@ -1,228 +1,127 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
-/// Supported agent types (43+).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AgentType {
-    Amp,
-    Antigravity,
-    Augment,
-    ClaudeCode,
-    Openclaw,
-    Cline,
-    Codebuddy,
-    Codex,
-    CommandCode,
-    Continue,
-    Cortex,
-    Crush,
-    Cursor,
-    Droid,
-    GeminiCli,
-    GithubCopilot,
-    Goose,
-    IflowCli,
-    Junie,
-    Kilo,
-    KimiCli,
-    KiroCli,
-    Kode,
-    Mcpjam,
-    MistralVibe,
-    Mux,
-    Neovate,
-    Opencode,
-    Openhands,
-    Pi,
-    Qoder,
-    QwenCode,
-    Replit,
-    Roo,
-    Trae,
-    TraeCn,
-    Warp,
-    Windsurf,
-    Zencoder,
-    Pochi,
-    Adal,
-    Universal,
+/// Installation scope: current project or user-global.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Project,
+    Global,
 }
 
-/// How an agent's installation is detected on disk.
-pub enum DetectStrategy {
-    DirExists(PathBuf),
-    AnyDirExists(Vec<PathBuf>),
-    Never,
+/// How a skill is placed into an agent's directory when it differs from the canonical store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallMode {
+    #[default]
+    Symlink,
+    Copy,
 }
 
-impl DetectStrategy {
-    pub fn is_installed(&self) -> bool {
-        match self {
-            Self::DirExists(p) => p.exists(),
-            Self::AnyDirExists(paths) => paths.iter().any(|p| p.exists()),
-            Self::Never => false,
-        }
-    }
-}
-
-/// Static configuration for one agent platform.
-#[allow(dead_code)]
-pub struct AgentConfig {
-    pub agent_type: AgentType,
-    pub name: &'static str,
-    pub display_name: &'static str,
-    /// Relative dir under a project root (e.g. ".cursor/skills").
-    pub skills_dir: &'static str,
-    /// Absolute global skills directory, resolved at init time.
-    pub global_skills_dir: Option<PathBuf>,
-    pub detect: DetectStrategy,
-    pub show_in_universal_list: bool,
-}
-
-/// A discovered skill from disk or remote.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Skill {
-    pub name: String,
-    pub description: String,
-    pub path: PathBuf,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub raw_content: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plugin_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<HashMap<String, serde_json::Value>>,
-}
-
-/// The type of source a skill is being installed from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Supported source kinds for private-first local & Git skill management.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SourceType {
+    Local,
     Github,
     Gitlab,
     #[default]
     Git,
-    Local,
-    WellKnown,
-}
-
-impl SourceType {
-    /// Lowercase label for telemetry / API (`sourceType` query param), aligned with lock `source_type`.
-    pub fn telemetry_source_type(self) -> &'static str {
-        match self {
-            SourceType::Github => "github",
-            SourceType::Gitlab => "gitlab",
-            SourceType::Git => "git",
-            SourceType::Local => "local",
-            SourceType::WellKnown => "wellknown",
-        }
-    }
 }
 
 /// Result of parsing a user-supplied source string.
 #[derive(Debug, Clone, Default)]
 pub struct ParsedSource {
     pub source_type: SourceType,
+    /// Canonical git clone URL or canonical local path string.
     pub url: String,
-    pub subpath: Option<String>,
     pub local_path: Option<PathBuf>,
     pub ref_branch: Option<String>,
+    pub subpath: Option<String>,
     pub skill_filter: Option<String>,
 }
 
-/// A skill fetched from a remote provider.
+/// Data-driven configuration for one AI coding agent.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct RemoteSkill {
+pub struct AgentConfig {
+    pub id: String,
+    pub display_name: String,
+    /// Relative directory under project root (e.g. ".claude/skills").
+    pub project_dir: String,
+    /// Absolute global skills directory.
+    pub global_dir: Option<PathBuf>,
+    /// Paths whose existence indicates this agent is installed on the machine.
+    pub detect_paths: Vec<PathBuf>,
+}
+
+impl AgentConfig {
+    pub fn is_installed(&self) -> bool {
+        self.detect_paths.iter().any(|p| p.exists())
+    }
+
+    pub fn skills_dir(&self, scope: Scope, project_root: &std::path::Path) -> Option<PathBuf> {
+        match scope {
+            Scope::Project => Some(project_root.join(&self.project_dir)),
+            Scope::Global => self.global_dir.clone(),
+        }
+    }
+}
+
+/// A discovered skill package on disk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Skill {
     pub name: String,
     pub description: String,
-    pub content: String,
-    pub install_name: String,
-    pub source_url: String,
-    pub provider_id: String,
-    pub source_identifier: String,
+    pub path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<HashMap<String, serde_json::Value>>,
+    /// Relative file paths inside the skill directory (for inspection & future Hub analysis).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
-/// Install mode selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InstallMode {
-    Symlink,
-    Copy,
-}
-
-/// Result of installing a single skill for one agent.
-#[derive(Debug)]
-#[allow(dead_code)]
+/// Result of installing a single skill into one agent target.
+#[derive(Debug, Clone)]
 pub struct InstallResult {
     pub success: bool,
     pub path: PathBuf,
-    pub canonical_path: Option<PathBuf>,
     pub mode: InstallMode,
-    pub symlink_failed: bool,
+    pub direct_store: bool,
+    pub symlink_fallback: bool,
     pub error: Option<String>,
 }
 
-/// Global lock file entry (version 3).
+/// Unified lock entry shared by both project (`./skills-lock.json`) and global (`~/.x-skill/lock.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SkillLockEntry {
+pub struct LockEntry {
+    /// Original user-provided source string (or normalized shorthand/URL).
     pub source: String,
-    pub source_type: String,
-    pub source_url: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub skill_path: Option<String>,
-    pub skill_folder_hash: String,
+    pub source_type: SourceType,
+    /// Canonical git clone URL or absolute local path.
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpath: Option<String>,
+    /// Original skill name from SKILL.md frontmatter (used to re-select on update/install).
+    pub skill_name: String,
+    /// Git commit SHA at install/update time (for Git sources).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Deterministic SHA-256 hash of the skill directory contents.
+    pub content_hash: String,
+    /// Agent IDs this skill is installed into.
+    pub agents: Vec<String>,
+    pub mode: InstallMode,
     pub installed_at: String,
     pub updated_at: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plugin_name: Option<String>,
 }
 
-/// Global lock file.
+/// Unified lock file format (sorted by sanitized skill key).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SkillLockFile {
+pub struct LockFile {
     pub version: u32,
-    pub skills: std::collections::BTreeMap<String, SkillLockEntry>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dismissed: Option<DismissedState>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_selected_agents: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DismissedState {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub find_skills_prompt: Option<bool>,
-}
-
-/// Project lock file entry (version 1).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LocalSkillLockEntry {
-    pub source: String,
-    pub source_type: String,
-    pub computed_hash: String,
-}
-
-/// Project lock file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LocalSkillLockFile {
-    pub version: u32,
-    pub skills: std::collections::BTreeMap<String, LocalSkillLockEntry>,
-}
-
-/// Provider match result.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct ProviderMatch {
-    pub matches: bool,
-    pub source_identifier: Option<String>,
-}
-
-/// Audit API response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuditResponse {
-    #[serde(flatten)]
-    pub data: HashMap<String, serde_json::Value>,
+    pub skills: BTreeMap<String, LockEntry>,
 }
 
 /// Options for the `add` command.

@@ -3,9 +3,8 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(
     name = "x-skill",
-    about = "The open agent skills ecosystem",
-    version,
-    arg_required_else_help = true
+    about = "Private-first local manager for AI agent skills",
+    version
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -14,62 +13,43 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Install skills from a source
-    #[command(visible_aliases = ["a", "i", "install"])]
+    /// Install skills from a local path or Git repository
+    #[command(visible_alias = "a")]
     Add {
-        /// Source to install from (GitHub shorthand, URL, local path, etc.)
+        /// Source to install from (local path, GitHub/GitLab shorthand, or any Git URL)
         source: String,
 
-        /// Install to global (home) directory
+        /// Install to user-global scope
         #[arg(short, long)]
         global: bool,
 
-        /// Skip all prompts
+        /// Skip interactive prompts
         #[arg(short, long)]
         yes: bool,
 
-        /// List discovered skills and exit
+        /// List discovered skills in source and exit
         #[arg(short, long)]
         list: bool,
 
-        /// Select all skills and all agents
+        /// Select all discovered skills and all configured agents
         #[arg(long)]
         all: bool,
 
-        /// Target agent(s). Use '*' for all.
+        /// Target agent ID(s). Use '*' for all configured agents.
         #[arg(short, long, num_args = 1..)]
         agent: Vec<String>,
 
-        /// Target skill(s). Use '*' for all.
+        /// Target skill name(s). Use '*' for all discovered skills.
         #[arg(short, long, num_args = 1..)]
         skill: Vec<String>,
 
-        /// Enable full-depth recursive skill discovery
+        /// Recursively search all subdirectories for SKILL.md
         #[arg(long)]
         full_depth: bool,
 
-        /// Force copy mode instead of symlink
+        /// Copy files directly instead of creating symlinks
         #[arg(long)]
         copy: bool,
-    },
-
-    /// Remove installed skills
-    #[command(visible_aliases = ["rm", "r"])]
-    Remove {
-        /// Skill name to remove
-        skill: Option<String>,
-
-        /// Target agent
-        #[arg(short, long)]
-        agent: Option<String>,
-
-        /// Remove from global directory
-        #[arg(short, long)]
-        global: bool,
-
-        /// Skip confirmation
-        #[arg(short, long)]
-        yes: bool,
     },
 
     /// List installed skills
@@ -79,27 +59,51 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
 
-        /// List global skills
+        /// List user-global skills instead of project skills
         #[arg(short, long)]
         global: bool,
     },
 
-    /// Search for skills
-    #[command(visible_aliases = ["search", "f", "s"])]
-    Find {
-        /// Search query
-        query: Option<String>,
+    /// Remove installed skills
+    #[command(visible_aliases = ["rm", "r"])]
+    Remove {
+        /// Skill name to remove (interactive selection if omitted)
+        skill: Option<String>,
+
+        /// Only remove from a specific agent ID
+        #[arg(short, long)]
+        agent: Option<String>,
+
+        /// Remove from user-global scope
+        #[arg(short, long)]
+        global: bool,
+
+        /// Skip confirmation prompt
+        #[arg(short, long)]
+        yes: bool,
     },
 
-    /// Check for skill updates
-    Check,
+    /// Check installed skills for updates
+    Check {
+        /// Check user-global skills instead of project skills
+        #[arg(short, long)]
+        global: bool,
+    },
 
-    /// Update all outdated skills
+    /// Update outdated skills
     #[command(visible_alias = "upgrade")]
-    Update,
+    Update {
+        /// Specific skill name to update (updates all outdated skills if omitted)
+        skill: Option<String>,
 
-    /// Configure x-skill settings (language, etc.)
-    Config,
+        /// Update user-global skills instead of project skills
+        #[arg(short, long)]
+        global: bool,
+    },
+
+    /// Restore project skills from ./skills-lock.json
+    #[command(visible_alias = "i")]
+    Install,
 
     /// Create a new SKILL.md template
     Init {
@@ -107,11 +111,22 @@ pub enum Commands {
         name: Option<String>,
     },
 
-    /// Sync skills from node_modules (experimental)
-    #[command(name = "experimental_sync")]
-    ExperimentalSync,
+    /// View or modify x-skill configuration (language, defaults, private hub URL)
+    Config {
+        /// Show current configuration as JSON
+        #[arg(long)]
+        show: bool,
 
-    /// Install skills from project lock file (experimental)
-    #[command(name = "experimental_install")]
-    ExperimentalInstall,
+        /// Set UI language (en or zh)
+        #[arg(long)]
+        lang: Option<String>,
+
+        /// Set default install mode (symlink or copy)
+        #[arg(long)]
+        mode: Option<String>,
+
+        /// Set private Skill Hub URL (pass empty string "" to clear)
+        #[arg(long)]
+        hub_url: Option<String>,
+    },
 }

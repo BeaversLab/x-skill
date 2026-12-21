@@ -4,108 +4,42 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-x-skill is a CLI tool for the open agent skills ecosystem. It manages skill packages for 42+ AI coding agents (Claude Code, Cursor, Codex, Gemini CLI, etc.). Skills are defined in `SKILL.md` files with YAML frontmatter and can be installed from GitHub, GitLab, local directories, or well-known URLs.
+`x-skill` is a private-first, local-first Rust CLI manager for AI coding agent skills (`SKILL.md` directories).
+- **Step 1 (current)**: Zero-telemetry, synchronous, pure-Rust CLI using the system `git` CLI and local filesystem to install, list, check, update, restore, and remove skills across project and global scopes.
+- **Step 2 (planned)**: Optional integration with a self-hosted private Skill Hub (`x-skill-site`) configured via `hub_url` in `~/.x-skill/config.json`.
 
-## Build and Development Commands
+## Build and Verification Commands
 
 ```bash
-# Build
-cargo build                    # Debug build
-cargo build --release          # Release build (LTO enabled)
-
-# Run
-cargo run -- <command>         # Run with command
-cargo run -- add owner/repo --list  # Example: list skills from a repo
-
-# Test
-cargo test                     # Run all tests
-cargo test test_init_creates   # Run specific test
-
-# Lint and Format
-cargo fmt --check              # Check formatting
-cargo fmt                      # Format code
-cargo clippy -- -D warnings    # Lint (CI enforces zero warnings)
+cargo build
+cargo build --release
+cargo test
+cargo fmt --check
+cargo clippy -- -D warnings
 ```
 
 ## Architecture
 
-### Core Module Structure
-
 | Module | Purpose |
 |--------|---------|
-| `main.rs` | Entry point, command routing via clap |
-| `cli.rs` | CLI definition with clap derive macros |
-| `commands/` | Individual command implementations (`add`, `remove`, `list`, `find`, `check`, `update`, `init`, `sync`, `install`) |
-| `agents.rs` | Agent configurations for 42+ coding tools |
-| `types.rs` | Core types: `AgentType`, `AgentConfig`, `Skill`, `ParsedSource`, lock file structures |
-| `source_parser.rs` | Source string parsing (GitHub shorthand, URLs, local paths) |
-| `skills.rs` | Skill discovery from directories |
-| `installer.rs` | Skill installation (symlink/copy modes) |
-| `skill_lock.rs` | Global lock file (`~/.agents/.skill-lock.json`) |
-| `local_lock.rs` | Project lock file (`./skills-lock.json`) |
-| `git.rs` | Git repository cloning via git2 |
-| `providers/` | Remote skill providers (well-known URL RFC 8615) |
-| `prompts/` | Interactive terminal prompts |
+| `main.rs` | Sync entry point, loads `AppConfig` & locale before `Cli::parse()` |
+| `cli.rs` | Clap CLI definition (`add`, `list`, `remove`, `check`, `update`, `install`, `init`, `config`) |
+| `config.rs` | `~/.x-skill/config.json` (`X_SKILL_HOME` override), locale resolution (`X_SKILL_LANG` > config > system locale), `custom_agents`, reserved `hub_url` |
+| `i18n.rs` | Dynamic lock-free en/zh lookup backed by `locales/{en,zh}.yaml` |
+| `types.rs` | Core domain models (`Scope`, `InstallMode`, `SourceType`, `AgentConfig`, `Skill`, `LockFile`, `LockEntry`) |
+| `agents.rs` | Data-driven built-in agent table (41 agents) merged with user `custom_agents` |
+| `source_parser.rs` | Parses local paths, GitHub/GitLab shorthand & tree URLs, self-hosted GitLab, SSH, and generic Git URLs |
+| `git.rs` | System `git` CLI wrapper with timeout, RAII `ClonedRepo` (`TempDir`), `rev-parse HEAD`, and `git ls-remote` |
+| `frontmatter.rs` | LF/CRLF-safe YAML frontmatter parser for `SKILL.md` |
+| `skills.rs` | Skill discovery, relative file inventory, and deterministic SHA-256 content hashing |
+| `installer.rs` | Unified Canonical Store (`.agents/skills`) + Target distribution (relative project symlinks, absolute global symlinks, safe symlink/dir removal) |
+| `lock.rs` | Symmetric project (`./skills-lock.json`) and global (`~/.x-skill/lock.json`) lock file persistence |
+| `commands/` | Individual CLI subcommands (`add`, `list`, `remove`, `check`, `update`, `install`, `init`, `config`) |
 
-### Key Concepts
+## Key Invariants
 
-- **Universal Agents**: Agents sharing `.agents/skills/` path (Claude Code, Cursor, Codex, etc.). Files written once, no symlinks needed.
-- **Lock Files**: Global lock tracks installed skills with GitHub tree SHA for update detection; project lock uses content SHA-256 for reproducibility.
-- **Source Types**: `github`, `gitlab`, `git`, `local`, `well-known` - parsed from user input strings.
-
-### Data Flow (add command)
-
-1. `source_parser::parse_source()` resolves input to `ParsedSource`
-2. Remote sources: `git::clone_repo()` to temp directory
-3. `skills::discover_skills()` scans for `SKILL.md` files
-4. User selects skills and agents (interactive or via flags)
-5. `installer::install_skill()` creates symlinks or copies files
-6. Lock files updated with skill metadata
-
-## Adding a New Agent
-
-1. Add variant to `AgentType` enum in `types.rs`
-2. Add `AgentConfig` entry in `agents.rs` `build_agent_configs()`:
-   - `skills_dir`: Relative project path (e.g., `.cursor/skills`)
-   - `global_skills_dir`: Absolute global path using `home()` or `config_home()`
-   - `detect`: `DetectStrategy::DirExists(path)` or `AnyDirExists(paths)`
-3. If `skills_dir == ".agents/skills"`, agent is automatically a Universal Agent
-
-## Source Parsing Priority
-
-`source_parser::parse_source()` checks in order:
-1. Local paths (`./`, `../`, absolute paths)
-2. GitHub tree URLs (`github.com/owner/repo/tree/branch/path`)
-3. GitLab tree URLs (`gitlab.com/owner/repo/-/tree/branch/path`)
-4. GitHub shorthand (`owner/repo`, `owner/repo@skill`)
-5. Well-known URLs (HTTP(S) URLs)
-6. Generic Git URLs (fallback)
-
-## Skill File Format
-
-```markdown
----
-name: skill-name
-description: Brief description for triggering
-metadata:
-  internal: true  # Optional: hide from normal discovery
----
-
-# Skill Name
-
-Instructions for the agent when this skill is active.
-```
-
-## Environment Variables
-
-| Variable | Purpose |
-|----------|---------|
-| `DISABLE_TELEMETRY` / `DO_NOT_TRACK` | Disable anonymous telemetry |
-| `GITHUB_TOKEN` / `GH_TOKEN` | GitHub API authentication (higher rate limit) |
-| `CODEX_HOME` | Custom Codex directory |
-| `CLAUDE_CONFIG_DIR` | Custom Claude Code config directory |
-| `XDG_STATE_HOME` | Custom global lock file location |
-
-## Release Profile
-
-`Cargo.toml` configures release builds with LTO, symbol stripping, and single codegen unit for smaller binaries. CI builds cross-platform releases on tags.
+- **No silent external calls**: `x-skill` must never send telemetry or hit third-party SaaS endpoints by default.
+- **No startup prompts**: Language resolution never blocks `--help`, `--version`, `--json`, or scripts.
+- **Scope isolation**: Project installs write only `./skills-lock.json`; global installs write only `~/.x-skill/lock.json`.
+- **Store vs Target rule**: If an agent's resolved skills dir equals the canonical store dir for that scope, copy directly; never create self-referential symlinks.
+- **Safe removal**: Always use `installer::remove_path_safely` (checks `symlink_metadata`) so symlinks and broken symlinks are unlinked without touching target directories.

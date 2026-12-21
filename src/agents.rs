@@ -1,6 +1,6 @@
-use crate::constants::UNIVERSAL_SKILLS_DIR;
-use crate::types::{AgentConfig, AgentType, DetectStrategy};
-use std::path::PathBuf;
+use crate::config::{expand_tilde, AppConfig};
+use crate::types::AgentConfig;
+use std::path::{Path, PathBuf};
 
 fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
@@ -26,9 +26,8 @@ fn claude_home() -> PathBuf {
         .unwrap_or_else(|| home().join(".claude"))
 }
 
-pub fn get_openclaw_global_skills_dir() -> PathBuf {
-    let h = home();
-    for name in &[".openclaw", ".clawdbot", ".moltbot"] {
+fn openclaw_global_skills_dir(h: &Path) -> PathBuf {
+    for name in [".openclaw", ".clawdbot", ".moltbot"] {
         let dir = h.join(name);
         if dir.exists() {
             return dir.join("skills");
@@ -37,468 +36,393 @@ pub fn get_openclaw_global_skills_dir() -> PathBuf {
     h.join(".openclaw/skills")
 }
 
-pub fn build_agent_configs() -> Vec<AgentConfig> {
+fn agent(
+    id: &str,
+    display_name: &str,
+    project_dir: &str,
+    global_dir: Option<PathBuf>,
+    detect_paths: Vec<PathBuf>,
+) -> AgentConfig {
+    AgentConfig {
+        id: id.to_string(),
+        display_name: display_name.to_string(),
+        project_dir: project_dir.to_string(),
+        global_dir,
+        detect_paths,
+    }
+}
+
+/// Build the full data-driven list of supported agents, merging any user-defined
+/// custom agents from `AppConfig` (matching IDs override built-ins).
+pub fn build_agent_configs(cfg: &AppConfig, project_root: &Path) -> Vec<AgentConfig> {
     let h = home();
-    let cfg = config_home();
+    let xdg = config_home();
     let codex = codex_home();
     let claude = claude_home();
-    let cwd = std::env::current_dir().unwrap_or_default();
 
-    vec![
-        AgentConfig {
-            agent_type: AgentType::Amp,
-            name: "amp",
-            display_name: "Amp",
-            skills_dir: ".agents/skills",
-            global_skills_dir: Some(cfg.join("agents/skills")),
-            detect: DetectStrategy::DirExists(cfg.join("amp")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Antigravity,
-            name: "antigravity",
-            display_name: "Antigravity",
-            skills_dir: ".agent/skills",
-            global_skills_dir: Some(h.join(".gemini/antigravity/skills")),
-            detect: DetectStrategy::DirExists(h.join(".gemini/antigravity")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Augment,
-            name: "augment",
-            display_name: "Augment",
-            skills_dir: ".augment/skills",
-            global_skills_dir: Some(h.join(".augment/skills")),
-            detect: DetectStrategy::DirExists(h.join(".augment")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::ClaudeCode,
-            name: "claude-code",
-            display_name: "Claude Code",
-            skills_dir: ".claude/skills",
-            global_skills_dir: Some(claude.join("skills")),
-            detect: DetectStrategy::DirExists(claude.clone()),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Openclaw,
-            name: "openclaw",
-            display_name: "OpenClaw",
-            skills_dir: "skills",
-            global_skills_dir: Some(get_openclaw_global_skills_dir()),
-            detect: DetectStrategy::AnyDirExists(vec![
-                h.join(".openclaw"),
-                h.join(".clawdbot"),
-                h.join(".moltbot"),
-            ]),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Cline,
-            name: "cline",
-            display_name: "Cline",
-            skills_dir: ".agents/skills",
-            global_skills_dir: Some(h.join(".agents/skills")),
-            detect: DetectStrategy::DirExists(h.join(".cline")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Codebuddy,
-            name: "codebuddy",
-            display_name: "CodeBuddy",
-            skills_dir: ".codebuddy/skills",
-            global_skills_dir: Some(h.join(".codebuddy/skills")),
-            detect: DetectStrategy::AnyDirExists(vec![
-                cwd.join(".codebuddy"),
-                h.join(".codebuddy"),
-            ]),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Codex,
-            name: "codex",
-            display_name: "Codex",
-            skills_dir: ".agents/skills",
-            global_skills_dir: Some(codex.join("skills")),
-            detect: DetectStrategy::AnyDirExists(vec![codex.clone(), PathBuf::from("/etc/codex")]),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::CommandCode,
-            name: "command-code",
-            display_name: "Command Code",
-            skills_dir: ".commandcode/skills",
-            global_skills_dir: Some(h.join(".commandcode/skills")),
-            detect: DetectStrategy::DirExists(h.join(".commandcode")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Continue,
-            name: "continue",
-            display_name: "Continue",
-            skills_dir: ".continue/skills",
-            global_skills_dir: Some(h.join(".continue/skills")),
-            detect: DetectStrategy::AnyDirExists(vec![cwd.join(".continue"), h.join(".continue")]),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Cortex,
-            name: "cortex",
-            display_name: "Cortex Code",
-            skills_dir: ".cortex/skills",
-            global_skills_dir: Some(h.join(".snowflake/cortex/skills")),
-            detect: DetectStrategy::DirExists(h.join(".snowflake/cortex")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Crush,
-            name: "crush",
-            display_name: "Crush",
-            skills_dir: ".crush/skills",
-            global_skills_dir: Some(h.join(".config/crush/skills")),
-            detect: DetectStrategy::DirExists(h.join(".config/crush")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Cursor,
-            name: "cursor",
-            display_name: "Cursor",
-            skills_dir: ".agents/skills",
-            global_skills_dir: Some(h.join(".cursor/skills")),
-            detect: DetectStrategy::DirExists(h.join(".cursor")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Droid,
-            name: "droid",
-            display_name: "Droid",
-            skills_dir: ".factory/skills",
-            global_skills_dir: Some(h.join(".factory/skills")),
-            detect: DetectStrategy::DirExists(h.join(".factory")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::GeminiCli,
-            name: "gemini-cli",
-            display_name: "Gemini CLI",
-            skills_dir: ".agents/skills",
-            global_skills_dir: Some(h.join(".gemini/skills")),
-            detect: DetectStrategy::DirExists(h.join(".gemini")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::GithubCopilot,
-            name: "github-copilot",
-            display_name: "GitHub Copilot",
-            skills_dir: ".agents/skills",
-            global_skills_dir: Some(h.join(".copilot/skills")),
-            detect: DetectStrategy::DirExists(h.join(".copilot")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Goose,
-            name: "goose",
-            display_name: "Goose",
-            skills_dir: ".goose/skills",
-            global_skills_dir: Some(cfg.join("goose/skills")),
-            detect: DetectStrategy::DirExists(cfg.join("goose")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::IflowCli,
-            name: "iflow-cli",
-            display_name: "iFlow CLI",
-            skills_dir: ".iflow/skills",
-            global_skills_dir: Some(h.join(".iflow/skills")),
-            detect: DetectStrategy::DirExists(h.join(".iflow")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Junie,
-            name: "junie",
-            display_name: "Junie",
-            skills_dir: ".junie/skills",
-            global_skills_dir: Some(h.join(".junie/skills")),
-            detect: DetectStrategy::DirExists(h.join(".junie")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Kilo,
-            name: "kilo",
-            display_name: "Kilo Code",
-            skills_dir: ".kilocode/skills",
-            global_skills_dir: Some(h.join(".kilocode/skills")),
-            detect: DetectStrategy::DirExists(h.join(".kilocode")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::KimiCli,
-            name: "kimi-cli",
-            display_name: "Kimi Code CLI",
-            skills_dir: ".agents/skills",
-            global_skills_dir: Some(h.join(".config/agents/skills")),
-            detect: DetectStrategy::DirExists(h.join(".kimi")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::KiroCli,
-            name: "kiro-cli",
-            display_name: "Kiro CLI",
-            skills_dir: ".kiro/skills",
-            global_skills_dir: Some(h.join(".kiro/skills")),
-            detect: DetectStrategy::DirExists(h.join(".kiro")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Kode,
-            name: "kode",
-            display_name: "Kode",
-            skills_dir: ".kode/skills",
-            global_skills_dir: Some(h.join(".kode/skills")),
-            detect: DetectStrategy::DirExists(h.join(".kode")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Mcpjam,
-            name: "mcpjam",
-            display_name: "MCPJam",
-            skills_dir: ".mcpjam/skills",
-            global_skills_dir: Some(h.join(".mcpjam/skills")),
-            detect: DetectStrategy::DirExists(h.join(".mcpjam")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::MistralVibe,
-            name: "mistral-vibe",
-            display_name: "Mistral Vibe",
-            skills_dir: ".vibe/skills",
-            global_skills_dir: Some(h.join(".vibe/skills")),
-            detect: DetectStrategy::DirExists(h.join(".vibe")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Mux,
-            name: "mux",
-            display_name: "Mux",
-            skills_dir: ".mux/skills",
-            global_skills_dir: Some(h.join(".mux/skills")),
-            detect: DetectStrategy::DirExists(h.join(".mux")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Neovate,
-            name: "neovate",
-            display_name: "Neovate",
-            skills_dir: ".neovate/skills",
-            global_skills_dir: Some(h.join(".neovate/skills")),
-            detect: DetectStrategy::DirExists(h.join(".neovate")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Opencode,
-            name: "opencode",
-            display_name: "OpenCode",
-            skills_dir: ".agents/skills",
-            global_skills_dir: Some(cfg.join("opencode/skills")),
-            detect: DetectStrategy::DirExists(cfg.join("opencode")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Openhands,
-            name: "openhands",
-            display_name: "OpenHands",
-            skills_dir: ".openhands/skills",
-            global_skills_dir: Some(h.join(".openhands/skills")),
-            detect: DetectStrategy::DirExists(h.join(".openhands")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Pi,
-            name: "pi",
-            display_name: "Pi",
-            skills_dir: ".pi/skills",
-            global_skills_dir: Some(h.join(".pi/agent/skills")),
-            detect: DetectStrategy::DirExists(h.join(".pi/agent")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Qoder,
-            name: "qoder",
-            display_name: "Qoder",
-            skills_dir: ".qoder/skills",
-            global_skills_dir: Some(h.join(".qoder/skills")),
-            detect: DetectStrategy::DirExists(h.join(".qoder")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::QwenCode,
-            name: "qwen-code",
-            display_name: "Qwen Code",
-            skills_dir: ".qwen/skills",
-            global_skills_dir: Some(h.join(".qwen/skills")),
-            detect: DetectStrategy::DirExists(h.join(".qwen")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Replit,
-            name: "replit",
-            display_name: "Replit",
-            skills_dir: ".agents/skills",
-            global_skills_dir: Some(cfg.join("agents/skills")),
-            detect: DetectStrategy::DirExists(cwd.join(".replit")),
-            show_in_universal_list: false,
-        },
-        AgentConfig {
-            agent_type: AgentType::Roo,
-            name: "roo",
-            display_name: "Roo Code",
-            skills_dir: ".roo/skills",
-            global_skills_dir: Some(h.join(".roo/skills")),
-            detect: DetectStrategy::DirExists(h.join(".roo")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Trae,
-            name: "trae",
-            display_name: "Trae",
-            skills_dir: ".trae/skills",
-            global_skills_dir: Some(h.join(".trae/skills")),
-            detect: DetectStrategy::DirExists(h.join(".trae")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::TraeCn,
-            name: "trae-cn",
-            display_name: "Trae CN",
-            skills_dir: ".trae/skills",
-            global_skills_dir: Some(h.join(".trae-cn/skills")),
-            detect: DetectStrategy::DirExists(h.join(".trae-cn")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Warp,
-            name: "warp",
-            display_name: "Warp",
-            skills_dir: ".agents/skills",
-            global_skills_dir: Some(h.join(".agents/skills")),
-            detect: DetectStrategy::DirExists(h.join(".warp")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Windsurf,
-            name: "windsurf",
-            display_name: "Windsurf",
-            skills_dir: ".windsurf/skills",
-            global_skills_dir: Some(h.join(".codeium/windsurf/skills")),
-            detect: DetectStrategy::DirExists(h.join(".codeium/windsurf")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Zencoder,
-            name: "zencoder",
-            display_name: "Zencoder",
-            skills_dir: ".zencoder/skills",
-            global_skills_dir: Some(h.join(".zencoder/skills")),
-            detect: DetectStrategy::DirExists(h.join(".zencoder")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Pochi,
-            name: "pochi",
-            display_name: "Pochi",
-            skills_dir: ".pochi/skills",
-            global_skills_dir: Some(h.join(".pochi/skills")),
-            detect: DetectStrategy::DirExists(h.join(".pochi")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Adal,
-            name: "adal",
-            display_name: "AdaL",
-            skills_dir: ".adal/skills",
-            global_skills_dir: Some(h.join(".adal/skills")),
-            detect: DetectStrategy::DirExists(h.join(".adal")),
-            show_in_universal_list: true,
-        },
-        AgentConfig {
-            agent_type: AgentType::Universal,
-            name: "universal",
-            display_name: "Universal",
-            skills_dir: ".agents/skills",
-            global_skills_dir: Some(cfg.join("agents/skills")),
-            detect: DetectStrategy::Never,
-            show_in_universal_list: false,
-        },
-    ]
+    let mut agents = vec![
+        agent(
+            "amp",
+            "Amp",
+            ".agents/skills",
+            Some(xdg.join("agents/skills")),
+            vec![xdg.join("amp")],
+        ),
+        agent(
+            "antigravity",
+            "Antigravity",
+            ".agent/skills",
+            Some(h.join(".gemini/antigravity/skills")),
+            vec![h.join(".gemini/antigravity")],
+        ),
+        agent(
+            "augment",
+            "Augment",
+            ".augment/skills",
+            Some(h.join(".augment/skills")),
+            vec![h.join(".augment")],
+        ),
+        agent(
+            "claude-code",
+            "Claude Code",
+            ".claude/skills",
+            Some(claude.join("skills")),
+            vec![claude.clone()],
+        ),
+        agent(
+            "openclaw",
+            "OpenClaw",
+            "skills",
+            Some(openclaw_global_skills_dir(&h)),
+            vec![h.join(".openclaw"), h.join(".clawdbot"), h.join(".moltbot")],
+        ),
+        agent(
+            "cline",
+            "Cline",
+            ".agents/skills",
+            Some(h.join(".agents/skills")),
+            vec![h.join(".cline")],
+        ),
+        agent(
+            "codebuddy",
+            "CodeBuddy",
+            ".codebuddy/skills",
+            Some(h.join(".codebuddy/skills")),
+            vec![project_root.join(".codebuddy"), h.join(".codebuddy")],
+        ),
+        agent(
+            "codex",
+            "Codex",
+            ".agents/skills",
+            Some(codex.join("skills")),
+            vec![codex.clone(), PathBuf::from("/etc/codex")],
+        ),
+        agent(
+            "command-code",
+            "Command Code",
+            ".commandcode/skills",
+            Some(h.join(".commandcode/skills")),
+            vec![h.join(".commandcode")],
+        ),
+        agent(
+            "continue",
+            "Continue",
+            ".continue/skills",
+            Some(h.join(".continue/skills")),
+            vec![project_root.join(".continue"), h.join(".continue")],
+        ),
+        agent(
+            "cortex",
+            "Cortex Code",
+            ".cortex/skills",
+            Some(h.join(".snowflake/cortex/skills")),
+            vec![h.join(".snowflake/cortex")],
+        ),
+        agent(
+            "crush",
+            "Crush",
+            ".crush/skills",
+            Some(h.join(".config/crush/skills")),
+            vec![h.join(".config/crush")],
+        ),
+        agent(
+            "cursor",
+            "Cursor",
+            ".agents/skills",
+            Some(h.join(".cursor/skills")),
+            vec![h.join(".cursor")],
+        ),
+        agent(
+            "droid",
+            "Droid",
+            ".factory/skills",
+            Some(h.join(".factory/skills")),
+            vec![h.join(".factory")],
+        ),
+        agent(
+            "gemini-cli",
+            "Gemini CLI",
+            ".agents/skills",
+            Some(h.join(".gemini/skills")),
+            vec![h.join(".gemini")],
+        ),
+        agent(
+            "github-copilot",
+            "GitHub Copilot",
+            ".agents/skills",
+            Some(h.join(".copilot/skills")),
+            vec![h.join(".copilot")],
+        ),
+        agent(
+            "goose",
+            "Goose",
+            ".goose/skills",
+            Some(xdg.join("goose/skills")),
+            vec![xdg.join("goose")],
+        ),
+        agent(
+            "iflow-cli",
+            "iFlow CLI",
+            ".iflow/skills",
+            Some(h.join(".iflow/skills")),
+            vec![h.join(".iflow")],
+        ),
+        agent(
+            "junie",
+            "Junie",
+            ".junie/skills",
+            Some(h.join(".junie/skills")),
+            vec![h.join(".junie")],
+        ),
+        agent(
+            "kilo",
+            "Kilo Code",
+            ".kilocode/skills",
+            Some(h.join(".kilocode/skills")),
+            vec![h.join(".kilocode")],
+        ),
+        agent(
+            "kimi-cli",
+            "Kimi Code CLI",
+            ".agents/skills",
+            Some(h.join(".config/agents/skills")),
+            vec![h.join(".kimi")],
+        ),
+        agent(
+            "kiro-cli",
+            "Kiro CLI",
+            ".kiro/skills",
+            Some(h.join(".kiro/skills")),
+            vec![h.join(".kiro")],
+        ),
+        agent(
+            "kode",
+            "Kode",
+            ".kode/skills",
+            Some(h.join(".kode/skills")),
+            vec![h.join(".kode")],
+        ),
+        agent(
+            "mcpjam",
+            "MCPJam",
+            ".mcpjam/skills",
+            Some(h.join(".mcpjam/skills")),
+            vec![h.join(".mcpjam")],
+        ),
+        agent(
+            "mistral-vibe",
+            "Mistral Vibe",
+            ".vibe/skills",
+            Some(h.join(".vibe/skills")),
+            vec![h.join(".vibe")],
+        ),
+        agent(
+            "mux",
+            "Mux",
+            ".mux/skills",
+            Some(h.join(".mux/skills")),
+            vec![h.join(".mux")],
+        ),
+        agent(
+            "neovate",
+            "Neovate",
+            ".neovate/skills",
+            Some(h.join(".neovate/skills")),
+            vec![h.join(".neovate")],
+        ),
+        agent(
+            "opencode",
+            "OpenCode",
+            ".agents/skills",
+            Some(xdg.join("opencode/skills")),
+            vec![xdg.join("opencode")],
+        ),
+        agent(
+            "openhands",
+            "OpenHands",
+            ".openhands/skills",
+            Some(h.join(".openhands/skills")),
+            vec![h.join(".openhands")],
+        ),
+        agent(
+            "pi",
+            "Pi",
+            ".pi/skills",
+            Some(h.join(".pi/agent/skills")),
+            vec![h.join(".pi/agent")],
+        ),
+        agent(
+            "qoder",
+            "Qoder",
+            ".qoder/skills",
+            Some(h.join(".qoder/skills")),
+            vec![h.join(".qoder")],
+        ),
+        agent(
+            "qwen-code",
+            "Qwen Code",
+            ".qwen/skills",
+            Some(h.join(".qwen/skills")),
+            vec![h.join(".qwen")],
+        ),
+        agent(
+            "replit",
+            "Replit",
+            ".agents/skills",
+            Some(xdg.join("agents/skills")),
+            vec![project_root.join(".replit")],
+        ),
+        agent(
+            "roo",
+            "Roo Code",
+            ".roo/skills",
+            Some(h.join(".roo/skills")),
+            vec![h.join(".roo")],
+        ),
+        agent(
+            "trae",
+            "Trae",
+            ".trae/skills",
+            Some(h.join(".trae/skills")),
+            vec![h.join(".trae")],
+        ),
+        agent(
+            "trae-cn",
+            "Trae CN",
+            ".trae/skills",
+            Some(h.join(".trae-cn/skills")),
+            vec![h.join(".trae-cn")],
+        ),
+        agent(
+            "warp",
+            "Warp",
+            ".agents/skills",
+            Some(h.join(".agents/skills")),
+            vec![h.join(".warp")],
+        ),
+        agent(
+            "windsurf",
+            "Windsurf",
+            ".windsurf/skills",
+            Some(h.join(".codeium/windsurf/skills")),
+            vec![h.join(".codeium/windsurf")],
+        ),
+        agent(
+            "zencoder",
+            "Zencoder",
+            ".zencoder/skills",
+            Some(h.join(".zencoder/skills")),
+            vec![h.join(".zencoder")],
+        ),
+        agent(
+            "pochi",
+            "Pochi",
+            ".pochi/skills",
+            Some(h.join(".pochi/skills")),
+            vec![h.join(".pochi")],
+        ),
+        agent(
+            "adal",
+            "AdaL",
+            ".adal/skills",
+            Some(h.join(".adal/skills")),
+            vec![h.join(".adal")],
+        ),
+    ];
+
+    // Merge user/enterprise custom agents (override by id if already exists)
+    for custom in &cfg.custom_agents {
+        let converted = AgentConfig {
+            id: custom.id.clone(),
+            display_name: custom.display_name.clone(),
+            project_dir: custom.project_dir.clone(),
+            global_dir: custom.global_dir.as_deref().map(expand_tilde),
+            detect_paths: custom
+                .detect_paths
+                .iter()
+                .map(|p| expand_tilde(p))
+                .collect(),
+        };
+        if let Some(existing) = agents.iter_mut().find(|a| a.id == converted.id) {
+            *existing = converted;
+        } else {
+            agents.push(converted);
+        }
+    }
+
+    agents
 }
 
 pub fn detect_installed_agents(configs: &[AgentConfig]) -> Vec<&AgentConfig> {
-    configs.iter().filter(|c| c.detect.is_installed()).collect()
+    configs.iter().filter(|c| c.is_installed()).collect()
 }
 
-pub fn get_universal_agents(configs: &[AgentConfig]) -> Vec<&AgentConfig> {
-    configs
-        .iter()
-        .filter(|c| is_universal_agent(c) && c.show_in_universal_list)
-        .collect()
-}
-
-#[allow(dead_code)]
-pub fn get_non_universal_agents(configs: &[AgentConfig]) -> Vec<&AgentConfig> {
-    configs.iter().filter(|c| !is_universal_agent(c)).collect()
-}
-
-pub fn is_universal_agent(config: &AgentConfig) -> bool {
-    config.skills_dir == UNIVERSAL_SKILLS_DIR
-}
-
-pub fn get_agent_config<'a>(configs: &'a [AgentConfig], name: &str) -> Option<&'a AgentConfig> {
-    configs.iter().find(|c| c.name == name)
+pub fn find_agent<'a>(configs: &'a [AgentConfig], id: &str) -> Option<&'a AgentConfig> {
+    configs.iter().find(|c| c.id.eq_ignore_ascii_case(id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::CustomAgentConfig;
 
     #[test]
-    fn test_builds_all_agents() {
-        let configs = build_agent_configs();
+    fn test_builds_builtin_agents() {
+        let configs = build_agent_configs(&AppConfig::default(), Path::new("."));
+        assert_eq!(configs.len(), 41);
+        assert!(find_agent(&configs, "claude-code").is_some());
+        assert!(find_agent(&configs, "cursor").is_some());
+        assert!(find_agent(&configs, "codex").is_some());
+    }
+
+    #[test]
+    fn test_custom_agent_merge_and_override() {
+        let cfg = AppConfig {
+            custom_agents: vec![
+                CustomAgentConfig {
+                    id: "my-corp-ai".into(),
+                    display_name: "Corp AI".into(),
+                    project_dir: ".corp-ai/skills".into(),
+                    global_dir: Some("~/.corp-ai/skills".into()),
+                    detect_paths: vec![],
+                },
+                CustomAgentConfig {
+                    id: "cursor".into(),
+                    display_name: "Cursor Custom".into(),
+                    project_dir: ".cursor-custom/skills".into(),
+                    global_dir: None,
+                    detect_paths: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let configs = build_agent_configs(&cfg, Path::new("."));
         assert_eq!(configs.len(), 42);
-    }
-
-    #[test]
-    fn test_universal_agents_filtered() {
-        let configs = build_agent_configs();
-        let universal = get_universal_agents(&configs);
-        for c in &universal {
-            assert_eq!(c.skills_dir, UNIVERSAL_SKILLS_DIR);
-            assert!(c.show_in_universal_list);
-        }
-    }
-
-    #[test]
-    fn test_non_universal_agents() {
-        let configs = build_agent_configs();
-        let non_universal = get_non_universal_agents(&configs);
-        for c in &non_universal {
-            assert_ne!(c.skills_dir, UNIVERSAL_SKILLS_DIR);
-        }
-    }
-
-    #[test]
-    fn test_get_agent_config_by_name() {
-        let configs = build_agent_configs();
-        let cursor = get_agent_config(&configs, "cursor").unwrap();
-        assert_eq!(cursor.display_name, "Cursor");
-        assert_eq!(cursor.skills_dir, ".agents/skills");
-    }
-
-    #[test]
-    fn test_universal_agent_is_never_detected() {
-        let configs = build_agent_configs();
-        let universal = get_agent_config(&configs, "universal").unwrap();
-        assert!(!universal.detect.is_installed());
-        assert!(!universal.show_in_universal_list);
+        let corp = find_agent(&configs, "my-corp-ai").unwrap();
+        assert_eq!(corp.project_dir, ".corp-ai/skills");
+        let cursor = find_agent(&configs, "cursor").unwrap();
+        assert_eq!(cursor.display_name, "Cursor Custom");
+        assert_eq!(cursor.project_dir, ".cursor-custom/skills");
     }
 }

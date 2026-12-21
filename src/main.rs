@@ -6,27 +6,23 @@ mod constants;
 mod error;
 mod frontmatter;
 mod git;
-mod http;
 mod i18n;
 mod installer;
-mod local_lock;
+mod lock;
 mod output;
-mod plugin_manifest;
 mod prompts;
-mod providers;
-mod skill_lock;
 mod skills;
 mod source_parser;
-mod telemetry;
 mod types;
 
 use clap::Parser;
 use cli::{Cli, Commands};
+use types::Scope;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    config::load_dotenv();
-    config::ensure_language();
+fn main() -> anyhow::Result<()> {
+    let app_cfg = config::load_config();
+    i18n::set_lang(config::resolve_language(&app_cfg));
+
     let cli = Cli::parse();
 
     match cli.command {
@@ -51,7 +47,15 @@ async fn main() -> anyhow::Result<()> {
                 full_depth,
                 copy,
             };
-            commands::add::run(&source, &opts).await?;
+            commands::add::run(&source, &opts, &app_cfg)?;
+        }
+        Some(Commands::List { json, global }) => {
+            let scope = if global {
+                Scope::Global
+            } else {
+                Scope::Project
+            };
+            commands::list::run(json, scope, &app_cfg)?;
         }
         Some(Commands::Remove {
             skill,
@@ -59,31 +63,42 @@ async fn main() -> anyhow::Result<()> {
             global,
             yes,
         }) => {
-            commands::remove::run(skill.as_deref(), agent.as_deref(), global, yes).await?;
+            let scope = if global {
+                Scope::Global
+            } else {
+                Scope::Project
+            };
+            commands::remove::run(skill.as_deref(), agent.as_deref(), scope, yes, &app_cfg)?;
         }
-        Some(Commands::List { json, global }) => {
-            commands::list::run(json, global).await?;
+        Some(Commands::Check { global }) => {
+            let scope = if global {
+                Scope::Global
+            } else {
+                Scope::Project
+            };
+            commands::check::run(scope)?;
         }
-        Some(Commands::Find { query }) => {
-            commands::find::run(query.as_deref()).await?;
+        Some(Commands::Update { skill, global }) => {
+            let scope = if global {
+                Scope::Global
+            } else {
+                Scope::Project
+            };
+            commands::update::run(skill.as_deref(), scope, &app_cfg)?;
         }
-        Some(Commands::Check) => {
-            commands::check::run().await?;
-        }
-        Some(Commands::Update) => {
-            commands::update::run().await?;
-        }
-        Some(Commands::Config) => {
-            commands::config::run()?;
+        Some(Commands::Install) => {
+            commands::install::run(&app_cfg)?;
         }
         Some(Commands::Init { name }) => {
             commands::init::run(name.as_deref())?;
         }
-        Some(Commands::ExperimentalSync) => {
-            commands::sync::run().await?;
-        }
-        Some(Commands::ExperimentalInstall) => {
-            commands::install::run().await?;
+        Some(Commands::Config {
+            show,
+            lang,
+            mode,
+            hub_url,
+        }) => {
+            commands::config::run(show, lang.as_deref(), mode.as_deref(), hub_url.as_deref())?;
         }
         None => {
             output::show_banner();

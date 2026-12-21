@@ -1,25 +1,26 @@
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Canonical single-source-of-truth directory for installed skills.
+/// Project scope: `<cwd>/.agents/skills`
+/// Global scope:  `~/.agents/skills`
+pub const STORE_REL_DIR: &str = ".agents/skills";
 
-pub const UNIVERSAL_SKILLS_DIR: &str = ".agents/skills";
-
-pub const SKILL_LOCK_FILENAME: &str = ".skill-lock.json";
-pub const LOCAL_LOCK_FILENAME: &str = "skills-lock.json";
 pub const SKILL_MD: &str = "SKILL.md";
+pub const LOCAL_LOCK_FILENAME: &str = "skills-lock.json";
+pub const GLOBAL_LOCK_FILENAME: &str = "lock.json";
+pub const CONFIG_FILENAME: &str = "config.json";
 
-pub const GLOBAL_LOCK_VERSION: u32 = 3;
-pub const LOCAL_LOCK_VERSION: u32 = 1;
+pub const LOCK_VERSION: u32 = 1;
 
-pub const SKILLS_API_URL: &str = "https://skills.sh";
-pub const TELEMETRY_URL: &str = "https://skills.sh/api/telemetry";
-pub const AUDIT_URL: &str = "https://skills.sh/api/audit";
+pub const GIT_TIMEOUT_SECS: u64 = 60;
 
-pub const GITHUB_API_BASE: &str = "https://api.github.com";
+/// Directories to skip during recursive skill discovery and hashing.
+pub const SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "dist",
+    "build",
+    "target",
+    "__pycache__",
+];
 
-pub const GIT_CLONE_TIMEOUT_SECS: u64 = 60;
-pub const AUDIT_TIMEOUT_MS: u64 = 3000;
-
-/// Directories to skip during recursive skill search.
-pub const SKIP_DIRS: &[&str] = &["node_modules", ".git", "dist", "build", "__pycache__"];
-
-/// Max recursion depth for full-depth skill discovery.
+/// Maximum recursion depth for skill discovery.
 pub const MAX_DISCOVERY_DEPTH: usize = 5;

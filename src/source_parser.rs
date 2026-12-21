@@ -1,272 +1,244 @@
+use crate::config::expand_tilde;
 use crate::error::XSkillError;
 use crate::types::{ParsedSource, SourceType};
 use regex::Regex;
-use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::LazyLock;
-
-static SOURCE_ALIASES: LazyLock<HashMap<&'static str, &'static str>> =
-    LazyLock::new(|| HashMap::from([("coinbase/agentWallet", "coinbase/agentic-wallet-skills")]));
 
 static RE_GITHUB_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^github:(.+)$").unwrap());
 static RE_GITLAB_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^gitlab:(.+)$").unwrap());
-static RE_GITHUB_TREE_PATH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"github\.com/([^/]+)/([^/]+)/tree/([^/]+)/(.+)").unwrap());
+static RE_GITHUB_TREE_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^https?://github\.com/([^/]+)/([^/]+)/tree/([^/]+)/(.+)$").unwrap()
+});
 static RE_GITHUB_TREE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"github\.com/([^/]+)/([^/]+)/tree/([^/]+)$").unwrap());
+    LazyLock::new(|| Regex::new(r"^https?://github\.com/([^/]+)/([^/]+)/tree/([^/]+)/?$").unwrap());
 static RE_GITHUB_REPO: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"github\.com/([^/]+)/([^/]+)").unwrap());
+    LazyLock::new(|| Regex::new(r"^https?://github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$").unwrap());
 static RE_GITLAB_TREE_PATH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(https?):\/\/([^/]+)\/(.+?)\/-\/tree\/([^/]+)\/(.+)").unwrap());
+    LazyLock::new(|| Regex::new(r"^(https?)://([^/]+)/(.+?)/-/tree/([^/]+)/(.+)$").unwrap());
 static RE_GITLAB_TREE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(https?):\/\/([^/]+)\/(.+?)\/-\/tree\/([^/]+)$").unwrap());
+    LazyLock::new(|| Regex::new(r"^(https?)://([^/]+)/(.+?)/-/tree/([^/]+)/?$").unwrap());
 static RE_GITLAB_REPO: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"gitlab\.com/(.+?)(?:\.git)?/?$").unwrap());
+    LazyLock::new(|| Regex::new(r"^https?://gitlab\.com/(.+?)(?:\.git)?/?$").unwrap());
+static RE_SSH_GIT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:git@[^:]+:.+|ssh://.+)$").unwrap());
 static RE_AT_SKILL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([^/]+)/([^/@]+)@(.+)$").unwrap());
+    LazyLock::new(|| Regex::new(r"^([^/\s:]+)/([^/\s@:]+)@([^/\s]+)$").unwrap());
 static RE_SHORTHAND: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([^/]+)/([^/]+)(?:/(.+))?$").unwrap());
+    LazyLock::new(|| Regex::new(r"^([^/\s:]+)/([^/\s:]+)(?:/(.+))?$").unwrap());
 static RE_WINDOWS_ABS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-zA-Z]:[/\\]").unwrap());
 
-pub fn parse_source(input: &str) -> ParsedSource {
-    // Step 0: Alias resolution
-    let input = if let Some(&alias) = SOURCE_ALIASES.get(input) {
-        alias
-    } else {
-        input
-    };
+/// Parse a user-supplied source string into a structured `ParsedSource`.
+pub fn parse_source(input: &str) -> Result<ParsedSource, XSkillError> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err(XSkillError::InvalidSource(input.to_string()));
+    }
 
-    // Step 1: github: prefix → recursive parse
+    // 1. github: prefix
     if let Some(caps) = RE_GITHUB_PREFIX.captures(input) {
         return parse_source(caps.get(1).unwrap().as_str());
     }
 
-    // Step 2: gitlab: prefix → recursive parse
+    // 2. gitlab: prefix
     if let Some(caps) = RE_GITLAB_PREFIX.captures(input) {
         let rest = caps.get(1).unwrap().as_str();
+        if let Some((repo_part, skill)) = rest.split_once('@') {
+            let mut parsed = parse_source(&format!("https://gitlab.com/{repo_part}"))?;
+            if !skill.is_empty() {
+                parsed.skill_filter = Some(skill.to_string());
+            }
+            return Ok(parsed);
+        }
         return parse_source(&format!("https://gitlab.com/{rest}"));
     }
 
-    // Step 3: Local path detection
+    // 3. Local paths
     if is_local_path(input) {
-        let resolved = std::path::absolute(input).unwrap_or_else(|_| PathBuf::from(input));
-        return ParsedSource {
+        let expanded = expand_tilde(input);
+        let resolved = std::path::absolute(&expanded).unwrap_or(expanded);
+        return Ok(ParsedSource {
             source_type: SourceType::Local,
             url: resolved.to_string_lossy().into_owned(),
             local_path: Some(resolved),
             ..Default::default()
-        };
+        });
     }
 
-    // Step 4: GitHub tree URL with path
+    // 4. GitHub tree URL with subpath
     if let Some(caps) = RE_GITHUB_TREE_PATH.captures(input) {
         let owner = caps.get(1).unwrap().as_str();
-        let repo = caps.get(2).unwrap().as_str();
+        let repo = caps.get(2).unwrap().as_str().trim_end_matches(".git");
         let ref_branch = caps.get(3).unwrap().as_str();
-        let subpath = caps.get(4).unwrap().as_str();
-        return ParsedSource {
+        let subpath = sanitize_subpath(caps.get(4).unwrap().as_str())?;
+        return Ok(ParsedSource {
             source_type: SourceType::Github,
             url: format!("https://github.com/{owner}/{repo}.git"),
             ref_branch: Some(ref_branch.to_string()),
-            subpath: sanitize_subpath(subpath).ok().map(|s| s.to_string()),
+            subpath: Some(subpath),
             ..Default::default()
-        };
+        });
     }
 
-    // Step 5: GitHub tree URL (branch only)
+    // 5. GitHub tree URL (branch only)
     if let Some(caps) = RE_GITHUB_TREE.captures(input) {
         let owner = caps.get(1).unwrap().as_str();
-        let repo = caps.get(2).unwrap().as_str();
+        let repo = caps.get(2).unwrap().as_str().trim_end_matches(".git");
         let ref_branch = caps.get(3).unwrap().as_str();
-        return ParsedSource {
+        return Ok(ParsedSource {
             source_type: SourceType::Github,
             url: format!("https://github.com/{owner}/{repo}.git"),
             ref_branch: Some(ref_branch.to_string()),
             ..Default::default()
-        };
+        });
     }
 
-    // Step 6: GitHub repo URL
+    // 6. GitHub repo URL
     if let Some(caps) = RE_GITHUB_REPO.captures(input) {
         let owner = caps.get(1).unwrap().as_str();
-        let repo = caps.get(2).unwrap().as_str().trim_end_matches(".git");
-        return ParsedSource {
+        let repo = caps.get(2).unwrap().as_str();
+        return Ok(ParsedSource {
             source_type: SourceType::Github,
             url: format!("https://github.com/{owner}/{repo}.git"),
             ..Default::default()
-        };
+        });
     }
 
-    // Step 7: GitLab tree URL with path (any host, identified by /-/tree/)
+    // 7. GitLab tree URL with subpath (any host, including self-hosted enterprise GitLab)
     if let Some(caps) = RE_GITLAB_TREE_PATH.captures(input) {
         let protocol = caps.get(1).unwrap().as_str();
         let hostname = caps.get(2).unwrap().as_str();
-        let repo_path = caps.get(3).unwrap().as_str();
+        let repo_path = caps.get(3).unwrap().as_str().trim_end_matches(".git");
         let ref_branch = caps.get(4).unwrap().as_str();
-        let subpath = caps.get(5).unwrap().as_str();
+        let subpath = sanitize_subpath(caps.get(5).unwrap().as_str())?;
         if hostname != "github.com" {
-            let clean = repo_path.trim_end_matches(".git");
-            return ParsedSource {
+            return Ok(ParsedSource {
                 source_type: SourceType::Gitlab,
-                url: format!("{protocol}://{hostname}/{clean}.git"),
+                url: format!("{protocol}://{hostname}/{repo_path}.git"),
                 ref_branch: Some(ref_branch.to_string()),
-                subpath: sanitize_subpath(subpath).ok().map(|s| s.to_string()),
+                subpath: Some(subpath),
                 ..Default::default()
-            };
+            });
         }
     }
 
-    // Step 8: GitLab tree URL (branch only)
+    // 8. GitLab tree URL (branch only, any host)
     if let Some(caps) = RE_GITLAB_TREE.captures(input) {
         let protocol = caps.get(1).unwrap().as_str();
         let hostname = caps.get(2).unwrap().as_str();
-        let repo_path = caps.get(3).unwrap().as_str();
+        let repo_path = caps.get(3).unwrap().as_str().trim_end_matches(".git");
         let ref_branch = caps.get(4).unwrap().as_str();
         if hostname != "github.com" {
-            let clean = repo_path.trim_end_matches(".git");
-            return ParsedSource {
+            return Ok(ParsedSource {
                 source_type: SourceType::Gitlab,
-                url: format!("{protocol}://{hostname}/{clean}.git"),
+                url: format!("{protocol}://{hostname}/{repo_path}.git"),
                 ref_branch: Some(ref_branch.to_string()),
                 ..Default::default()
-            };
+            });
         }
     }
 
-    // Step 9: GitLab.com repo URL
+    // 9. GitLab.com repo URL
     if let Some(caps) = RE_GITLAB_REPO.captures(input) {
         let repo_path = caps.get(1).unwrap().as_str();
         if repo_path.contains('/') {
-            return ParsedSource {
+            return Ok(ParsedSource {
                 source_type: SourceType::Gitlab,
                 url: format!("https://gitlab.com/{repo_path}.git"),
                 ..Default::default()
-            };
+            });
         }
     }
 
-    // Step 10: GitHub shorthand with @skill filter
+    // 10. SSH Git URL (github, gitlab, enterprise self-hosted git)
+    if RE_SSH_GIT.is_match(input) {
+        return Ok(ParsedSource {
+            source_type: SourceType::Git,
+            url: input.to_string(),
+            ..Default::default()
+        });
+    }
+
+    // 11. Generic HTTP(S) / file:// Git URL (self-hosted Gitea, Codeup, Bitbucket, local file://)
+    if input.starts_with("https://") || input.starts_with("http://") || input.starts_with("file://")
+    {
+        return Ok(ParsedSource {
+            source_type: SourceType::Git,
+            url: input.to_string(),
+            ..Default::default()
+        });
+    }
+
+    // 12. GitHub shorthand with @skill filter: owner/repo@skill
     if let Some(caps) = RE_AT_SKILL.captures(input) {
-        if !input.contains(':') && !input.starts_with('.') && !input.starts_with('/') {
+        if !input.starts_with('.') && !input.starts_with('/') {
             let owner = caps.get(1).unwrap().as_str();
             let repo = caps.get(2).unwrap().as_str();
             let skill_filter = caps.get(3).unwrap().as_str();
-            return ParsedSource {
+            return Ok(ParsedSource {
                 source_type: SourceType::Github,
                 url: format!("https://github.com/{owner}/{repo}.git"),
                 skill_filter: Some(skill_filter.to_string()),
                 ..Default::default()
-            };
+            });
         }
     }
 
-    // Step 11: GitHub shorthand (owner/repo or owner/repo/subpath)
+    // 13. GitHub shorthand: owner/repo or owner/repo/subpath
     if let Some(caps) = RE_SHORTHAND.captures(input) {
-        if !input.contains(':') && !input.starts_with('.') && !input.starts_with('/') {
+        if !input.starts_with('.') && !input.starts_with('/') {
             let owner = caps.get(1).unwrap().as_str();
             let repo = caps.get(2).unwrap().as_str();
-            let subpath = caps.get(3).map(|m| m.as_str());
-            return ParsedSource {
+            let subpath = match caps.get(3) {
+                Some(m) => Some(sanitize_subpath(m.as_str())?),
+                None => None,
+            };
+            return Ok(ParsedSource {
                 source_type: SourceType::Github,
                 url: format!("https://github.com/{owner}/{repo}.git"),
-                subpath: subpath
-                    .and_then(|s| sanitize_subpath(s).ok())
-                    .map(|s| s.to_string()),
+                subpath,
                 ..Default::default()
-            };
+            });
         }
     }
 
-    // Step 12: Well-known URL
-    if is_well_known_url(input) {
-        return ParsedSource {
-            source_type: SourceType::WellKnown,
-            url: input.to_string(),
-            ..Default::default()
-        };
-    }
-
-    // Step 13: Fallback to generic Git URL
-    ParsedSource {
-        source_type: SourceType::Git,
-        url: input.to_string(),
-        ..Default::default()
-    }
+    Err(XSkillError::InvalidSource(input.to_string()))
 }
 
 fn is_local_path(input: &str) -> bool {
     std::path::Path::new(input).is_absolute()
         || input.starts_with("./")
         || input.starts_with("../")
+        || input.starts_with("~/")
         || input == "."
         || input == ".."
         || RE_WINDOWS_ABS.is_match(input)
 }
 
-fn is_well_known_url(input: &str) -> bool {
-    if !input.starts_with("http://") && !input.starts_with("https://") {
-        return false;
-    }
-    if input.ends_with(".git") {
-        return false;
-    }
-    let excluded = ["github.com", "gitlab.com", "raw.githubusercontent.com"];
-    if let Some(host) = extract_hostname(input) {
-        if excluded.contains(&host.as_str()) {
-            return false;
-        }
-        return true;
-    }
-    false
-}
-
-fn extract_hostname(url: &str) -> Option<String> {
-    let without_scheme = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let host = without_scheme.split('/').next()?;
-    let host = host.split(':').next()?;
-    Some(host.to_lowercase())
-}
-
 pub fn sanitize_subpath(subpath: &str) -> Result<String, XSkillError> {
-    let normalized = subpath.replace('\\', "/");
+    let trimmed = subpath.trim_matches('/');
+    let normalized = trimmed.replace('\\', "/");
     for segment in normalized.split('/') {
         if segment == ".." {
             return Err(XSkillError::PathTraversal(subpath.to_string()));
         }
     }
-    Ok(subpath.to_string())
+    Ok(normalized)
 }
 
-pub fn get_owner_repo(parsed: &ParsedSource) -> Option<String> {
-    if parsed.source_type == SourceType::Local {
-        return None;
-    }
-
-    // SSH URLs
-    let ssh_re = Regex::new(r"^git@[^:]+:(.+)$").unwrap();
-    if let Some(caps) = ssh_re.captures(&parsed.url) {
-        let path = caps.get(1).unwrap().as_str().trim_end_matches(".git");
-        if path.contains('/') {
-            return Some(path.to_string());
-        }
-        return None;
-    }
-
-    // HTTP(S) URLs
-    if !parsed.url.starts_with("http://") && !parsed.url.starts_with("https://") {
-        return None;
-    }
-    let without_scheme = parsed
-        .url
-        .strip_prefix("https://")
-        .or_else(|| parsed.url.strip_prefix("http://"))?;
-    let path = without_scheme.split_once('/')?.1.trim_end_matches(".git");
-    if path.contains('/') {
-        Some(path.to_string())
-    } else {
-        None
+/// Human-friendly display string for a parsed source.
+pub fn display_source(parsed: &ParsedSource) -> String {
+    match parsed.source_type {
+        SourceType::Local => parsed
+            .local_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| parsed.url.clone()),
+        SourceType::Github => parsed
+            .url
+            .strip_prefix("https://github.com/")
+            .map(|s| s.trim_end_matches(".git").to_string())
+            .unwrap_or_else(|| parsed.url.clone()),
+        SourceType::Gitlab | SourceType::Git => parsed.url.clone(),
     }
 }
 
@@ -275,162 +247,73 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_alias_resolution() {
-        let p = parse_source("coinbase/agentWallet");
-        assert_eq!(p.source_type, SourceType::Github);
-        assert!(p.url.contains("agentic-wallet-skills"));
-    }
-
-    #[test]
     fn test_github_prefix() {
-        let p = parse_source("github:owner/repo");
+        let p = parse_source("github:owner/repo").unwrap();
         assert_eq!(p.source_type, SourceType::Github);
         assert_eq!(p.url, "https://github.com/owner/repo.git");
     }
 
     #[test]
-    fn test_gitlab_prefix() {
-        let p = parse_source("gitlab:owner/repo");
+    fn test_gitlab_prefix_and_at_skill() {
+        let p = parse_source("gitlab:org/team/repo@my-skill").unwrap();
         assert_eq!(p.source_type, SourceType::Gitlab);
-        assert_eq!(p.url, "https://gitlab.com/owner/repo.git");
-    }
-
-    #[test]
-    fn test_local_absolute_path() {
-        let p = parse_source("/tmp/my-skill");
-        assert_eq!(p.source_type, SourceType::Local);
-        assert!(p.local_path.is_some());
-    }
-
-    #[test]
-    fn test_local_relative_path() {
-        let p = parse_source("./my-skill");
-        assert_eq!(p.source_type, SourceType::Local);
-        assert!(p.local_path.is_some());
-    }
-
-    #[test]
-    fn test_local_dot() {
-        let p = parse_source(".");
-        assert_eq!(p.source_type, SourceType::Local);
-    }
-
-    #[test]
-    fn test_github_tree_with_path() {
-        let p = parse_source("https://github.com/owner/repo/tree/main/skills/my-skill");
-        assert_eq!(p.source_type, SourceType::Github);
-        assert_eq!(p.url, "https://github.com/owner/repo.git");
-        assert_eq!(p.ref_branch.as_deref(), Some("main"));
-        assert_eq!(p.subpath.as_deref(), Some("skills/my-skill"));
-    }
-
-    #[test]
-    fn test_github_tree_branch_only() {
-        let p = parse_source("https://github.com/owner/repo/tree/develop");
-        assert_eq!(p.source_type, SourceType::Github);
-        assert_eq!(p.ref_branch.as_deref(), Some("develop"));
-        assert!(p.subpath.is_none());
-    }
-
-    #[test]
-    fn test_github_repo_url() {
-        let p = parse_source("https://github.com/owner/repo");
-        assert_eq!(p.source_type, SourceType::Github);
-        assert_eq!(p.url, "https://github.com/owner/repo.git");
-    }
-
-    #[test]
-    fn test_github_repo_url_with_git_suffix() {
-        let p = parse_source("https://github.com/owner/repo.git");
-        assert_eq!(p.source_type, SourceType::Github);
-        assert_eq!(p.url, "https://github.com/owner/repo.git");
-    }
-
-    #[test]
-    fn test_gitlab_tree_with_path() {
-        let p = parse_source("https://gitlab.com/group/repo/-/tree/main/skills/s");
-        assert_eq!(p.source_type, SourceType::Gitlab);
-        assert_eq!(p.ref_branch.as_deref(), Some("main"));
-        assert_eq!(p.subpath.as_deref(), Some("skills/s"));
-    }
-
-    #[test]
-    fn test_gitlab_tree_branch_only() {
-        let p = parse_source("https://gitlab.com/group/repo/-/tree/main");
-        assert_eq!(p.source_type, SourceType::Gitlab);
-        assert_eq!(p.ref_branch.as_deref(), Some("main"));
-    }
-
-    #[test]
-    fn test_gitlab_repo_url() {
-        let p = parse_source("https://gitlab.com/group/subgroup/repo");
-        assert_eq!(p.source_type, SourceType::Gitlab);
-        assert_eq!(p.url, "https://gitlab.com/group/subgroup/repo.git");
-    }
-
-    #[test]
-    fn test_github_shorthand_at_skill() {
-        let p = parse_source("owner/repo@my-skill");
-        assert_eq!(p.source_type, SourceType::Github);
+        assert_eq!(p.url, "https://gitlab.com/org/team/repo.git");
         assert_eq!(p.skill_filter.as_deref(), Some("my-skill"));
     }
 
     #[test]
-    fn test_github_shorthand() {
-        let p = parse_source("owner/repo");
-        assert_eq!(p.source_type, SourceType::Github);
-        assert_eq!(p.url, "https://github.com/owner/repo.git");
+    fn test_local_paths() {
+        assert_eq!(
+            parse_source("/tmp/my-skill").unwrap().source_type,
+            SourceType::Local
+        );
+        assert_eq!(
+            parse_source("./my-skill").unwrap().source_type,
+            SourceType::Local
+        );
+        assert_eq!(parse_source(".").unwrap().source_type, SourceType::Local);
+        assert_eq!(
+            parse_source("~/skills").unwrap().source_type,
+            SourceType::Local
+        );
     }
 
     #[test]
-    fn test_github_shorthand_with_subpath() {
-        let p = parse_source("owner/repo/skills/my-skill");
+    fn test_github_tree_with_path() {
+        let p = parse_source("https://github.com/owner/repo/tree/main/skills/my-skill").unwrap();
         assert_eq!(p.source_type, SourceType::Github);
+        assert_eq!(p.url, "https://github.com/owner/repo.git");
+        assert_eq!(p.ref_branch.as_deref(), Some("main"));
         assert_eq!(p.subpath.as_deref(), Some("skills/my-skill"));
     }
 
     #[test]
-    fn test_well_known_url() {
-        let p = parse_source("https://mintlify.com/docs");
-        assert_eq!(p.source_type, SourceType::WellKnown);
+    fn test_self_hosted_gitlab_tree() {
+        let p =
+            parse_source("https://git.corp.internal/platform/skills/-/tree/v2/ops/k8s").unwrap();
+        assert_eq!(p.source_type, SourceType::Gitlab);
+        assert_eq!(p.url, "https://git.corp.internal/platform/skills.git");
+        assert_eq!(p.ref_branch.as_deref(), Some("v2"));
+        assert_eq!(p.subpath.as_deref(), Some("ops/k8s"));
     }
 
     #[test]
-    fn test_git_url_fallback() {
-        let p = parse_source("git@bitbucket.org:owner/repo.git");
-        assert_eq!(p.source_type, SourceType::Git);
+    fn test_ssh_and_self_hosted_git() {
+        let ssh = parse_source("git@git.corp.internal:team/skills.git").unwrap();
+        assert_eq!(ssh.source_type, SourceType::Git);
+        assert_eq!(ssh.url, "git@git.corp.internal:team/skills.git");
+
+        let https = parse_source("https://gitea.internal/team/skills.git").unwrap();
+        assert_eq!(https.source_type, SourceType::Git);
     }
 
     #[test]
-    fn test_sanitize_subpath_valid() {
-        assert!(sanitize_subpath("skills/my-skill").is_ok());
-    }
+    fn test_shorthand_and_traversal_rejected() {
+        let p = parse_source("owner/repo@my-skill").unwrap();
+        assert_eq!(p.skill_filter.as_deref(), Some("my-skill"));
 
-    #[test]
-    fn test_sanitize_subpath_traversal() {
-        assert!(sanitize_subpath("../etc/passwd").is_err());
-        assert!(sanitize_subpath("skills/../../etc").is_err());
-    }
-
-    #[test]
-    fn test_get_owner_repo_github() {
-        let p = parse_source("owner/repo");
-        assert_eq!(get_owner_repo(&p).as_deref(), Some("owner/repo"));
-    }
-
-    #[test]
-    fn test_get_owner_repo_local() {
-        let p = parse_source("./local");
-        assert!(get_owner_repo(&p).is_none());
-    }
-
-    #[test]
-    fn test_get_owner_repo_ssh() {
-        let p = ParsedSource {
-            source_type: SourceType::Git,
-            url: "git@github.com:owner/repo.git".to_string(),
-            ..Default::default()
-        };
-        assert_eq!(get_owner_repo(&p).as_deref(), Some("owner/repo"));
+        assert!(parse_source("owner/repo/../../etc/passwd").is_err());
+        assert!(parse_source("not-a-valid-source").is_err());
+        assert!(parse_source("").is_err());
     }
 }

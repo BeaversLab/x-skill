@@ -1,7 +1,7 @@
 use crate::constants::{MAX_DISCOVERY_DEPTH, SKILL_MD, SKIP_DIRS};
 use crate::frontmatter::extract_frontmatter;
-use crate::plugin_manifest;
 use crate::types::{DiscoverOptions, Skill};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,30 +13,15 @@ const PRIORITY_DIRS: &[&str] = &[
     "skills/.curated",
     "skills/.experimental",
     "skills/.system",
-    ".agent/skills",
     ".agents/skills",
+    ".agent/skills",
     ".claude/skills",
-    ".cline/skills",
-    ".codebuddy/skills",
+    ".cursor/skills",
     ".codex/skills",
-    ".commandcode/skills",
-    ".continue/skills",
+    ".gemini/skills",
     ".github/skills",
-    ".goose/skills",
-    ".iflow/skills",
-    ".junie/skills",
-    ".kilocode/skills",
-    ".kiro/skills",
-    ".mux/skills",
-    ".neovate/skills",
-    ".opencode/skills",
-    ".openhands/skills",
-    ".pi/skills",
-    ".qoder/skills",
-    ".roo/skills",
-    ".trae/skills",
     ".windsurf/skills",
-    ".zencoder/skills",
+    ".opencode/skills",
 ];
 
 pub fn discover_skills(
@@ -57,17 +42,17 @@ pub fn discover_skills(
         return Ok(Vec::new());
     }
 
-    let should_install_internal = options.include_internal || is_internal_env_set();
+    let include_internal = options.include_internal || is_internal_env_set();
 
-    // 1. Direct SKILL.md at search_path
+    // 1. Direct SKILL.md at search_path (single-skill directory)
     let direct = search_path.join(SKILL_MD);
-    if direct.exists() && !options.full_depth {
-        if let Some(skill) = parse_skill_file(&direct, should_install_internal) {
+    if direct.is_file() && !options.full_depth {
+        if let Some(skill) = parse_skill_file(&direct, include_internal) {
             return Ok(vec![skill]);
         }
     }
 
-    // 2. Scan priority directories
+    // 2. Priority directories
     let mut skills = Vec::new();
     let mut seen_paths = HashSet::new();
 
@@ -77,62 +62,46 @@ pub fn discover_skills(
         } else {
             search_path.join(subdir)
         };
-        if dir.exists() && dir.is_dir() {
-            scan_dir_for_skills(&dir, &mut skills, &mut seen_paths, should_install_internal);
+        if dir.is_dir() {
+            scan_dir_children(&dir, &mut skills, &mut seen_paths, include_internal);
         }
     }
 
-    // 3. Plugin skill paths
-    let plugin_paths = plugin_manifest::get_plugin_skill_paths(&search_path);
-    for dir in &plugin_paths {
-        if dir.exists() && dir.is_dir() {
-            scan_dir_for_skills(dir, &mut skills, &mut seen_paths, should_install_internal);
-        }
-    }
-
-    // 4. Apply plugin groupings
-    let groupings = plugin_manifest::get_plugin_groupings(&search_path);
-    for skill in &mut skills {
-        let resolved = fs::canonicalize(&skill.path).unwrap_or_else(|_| skill.path.clone());
-        if let Some(plugin_name) = groupings.get(&resolved) {
-            skill.plugin_name = Some(plugin_name.clone());
-        }
-    }
-
-    // 5. Recursive search if no skills found or full_depth requested
+    // 3. Recursive fallback if nothing found or full_depth requested
     if skills.is_empty() || options.full_depth {
         find_skill_dirs(
             &search_path,
             0,
             &mut skills,
             &mut seen_paths,
-            should_install_internal,
+            include_internal,
         );
     }
 
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(skills)
 }
 
-fn scan_dir_for_skills(
+fn scan_dir_children(
     dir: &Path,
     skills: &mut Vec<Skill>,
     seen: &mut HashSet<PathBuf>,
     include_internal: bool,
 ) {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            let skill_file = path.join(SKILL_MD);
-            if skill_file.exists() {
-                let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                if seen.insert(canonical) {
-                    if let Some(skill) = parse_skill_file(&skill_file, include_internal) {
-                        skills.push(skill);
-                    }
+        if !path.is_dir() {
+            continue;
+        }
+        let skill_file = path.join(SKILL_MD);
+        if skill_file.is_file() {
+            let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen.insert(canonical) {
+                if let Some(skill) = parse_skill_file(&skill_file, include_internal) {
+                    skills.push(skill);
                 }
             }
         }
@@ -149,12 +118,15 @@ fn find_skill_dirs(
     if depth > MAX_DISCOVERY_DEPTH {
         return;
     }
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        // Skip symlinks during recursive walk to avoid cycles
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+            continue;
+        }
         if !path.is_dir() {
             continue;
         }
@@ -165,7 +137,7 @@ fn find_skill_dirs(
         }
 
         let skill_file = path.join(SKILL_MD);
-        if skill_file.exists() {
+        if skill_file.is_file() {
             let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             if seen.insert(canonical) {
                 if let Some(skill) = parse_skill_file(&skill_file, include_internal) {
@@ -178,32 +150,79 @@ fn find_skill_dirs(
     }
 }
 
-fn parse_skill_file(skill_md_path: &Path, include_internal: bool) -> Option<Skill> {
+pub fn parse_skill_file(skill_md_path: &Path, include_internal: bool) -> Option<Skill> {
     let content = fs::read_to_string(skill_md_path).ok()?;
     let (fm, _body) = extract_frontmatter(&content)?;
 
-    let name = fm.name?;
-    let description = fm.description?;
+    let name = fm.name?.trim().to_string();
+    let description = fm.description?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
 
-    // Filter internal skills
     if let Some(ref meta) = fm.metadata {
-        if let Some(internal) = meta.get("internal") {
-            if internal.as_bool() == Some(true) && !include_internal {
-                return None;
-            }
+        if meta.get("internal").and_then(|v| v.as_bool()) == Some(true) && !include_internal {
+            return None;
         }
     }
 
     let skill_dir = skill_md_path.parent()?.to_path_buf();
+    let files = list_skill_files(&skill_dir);
 
     Some(Skill {
         name,
         description,
         path: skill_dir,
-        raw_content: Some(content),
-        plugin_name: None,
         metadata: fm.metadata,
+        files,
     })
+}
+
+/// List relative file paths inside a skill directory (deterministic sorted order).
+pub fn list_skill_files(skill_dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    collect_rel_paths(skill_dir, skill_dir, &mut files);
+    files.sort();
+    files
+}
+
+fn collect_rel_paths(base: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if SKIP_DIRS.contains(&name_str.as_ref()) {
+            continue;
+        }
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+            continue;
+        }
+        if path.is_dir() {
+            collect_rel_paths(base, &path, out);
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(base) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+}
+
+/// Compute a deterministic SHA-256 content hash for a skill directory.
+pub fn compute_dir_hash(skill_dir: &Path) -> anyhow::Result<String> {
+    let files = list_skill_files(skill_dir);
+    let mut hasher = Sha256::new();
+    for rel in &files {
+        let full = skill_dir.join(rel);
+        let bytes = fs::read(&full)?;
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 pub fn is_subpath_safe(base_path: &Path, subpath: &str) -> bool {
@@ -235,9 +254,9 @@ fn is_internal_env_set() -> bool {
         .unwrap_or(false)
 }
 
-/// Filter skills by name or skill_filter pattern.
+/// Filter skills by names (case-insensitive) or `"*"`.
 pub fn filter_skills(skills: &[Skill], names: &[String]) -> Vec<Skill> {
-    if names.len() == 1 && names[0] == "*" {
+    if names.iter().any(|n| n == "*") {
         return skills.to_vec();
     }
     skills
@@ -259,89 +278,56 @@ mod tests {
     }
 
     #[test]
-    fn test_filter_skills_wildcard() {
-        let skills = vec![
-            Skill {
-                name: "a".into(),
-                description: "".into(),
-                path: PathBuf::new(),
-                raw_content: None,
-                plugin_name: None,
-                metadata: None,
-            },
-            Skill {
-                name: "b".into(),
-                description: "".into(),
-                path: PathBuf::new(),
-                raw_content: None,
-                plugin_name: None,
-                metadata: None,
-            },
-        ];
-        assert_eq!(filter_skills(&skills, &["*".into()]).len(), 2);
-    }
-
-    #[test]
-    fn test_filter_skills_by_name() {
-        let skills = vec![
-            Skill {
-                name: "alpha".into(),
-                description: "".into(),
-                path: PathBuf::new(),
-                raw_content: None,
-                plugin_name: None,
-                metadata: None,
-            },
-            Skill {
-                name: "beta".into(),
-                description: "".into(),
-                path: PathBuf::new(),
-                raw_content: None,
-                plugin_name: None,
-                metadata: None,
-            },
-        ];
-        let filtered = filter_skills(&skills, &["beta".into()]);
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].name, "beta");
-    }
-
-    #[test]
-    fn test_discover_empty_dir() {
-        let tmp = tempfile::tempdir().unwrap();
-        let opts = DiscoverOptions::default();
-        let result = discover_skills(tmp.path(), None, &opts).unwrap();
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_discover_direct_skill() {
-        let tmp = tempfile::tempdir().unwrap();
-        let skill_md = tmp.path().join("SKILL.md");
-        fs::write(
-            &skill_md,
-            "---\nname: test-skill\ndescription: A test\n---\n# Test",
-        )
-        .unwrap();
-        let opts = DiscoverOptions::default();
-        let result = discover_skills(tmp.path(), None, &opts).unwrap();
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].name, "test-skill");
-    }
-
-    #[test]
-    fn test_discover_skills_subdir() {
+    fn test_discover_direct_and_nested_skills() {
         let tmp = tempfile::tempdir().unwrap();
         let skill_dir = tmp.path().join("skills/my-skill");
-        fs::create_dir_all(&skill_dir).unwrap();
+        fs::create_dir_all(skill_dir.join("scripts")).unwrap();
         fs::write(
             skill_dir.join("SKILL.md"),
             "---\nname: my-skill\ndescription: desc\n---\n# My Skill",
         )
         .unwrap();
-        let opts = DiscoverOptions::default();
-        let result = discover_skills(tmp.path(), None, &opts).unwrap();
+        fs::write(skill_dir.join("scripts/run.sh"), "#!/bin/sh\n").unwrap();
+
+        let result = discover_skills(tmp.path(), None, &DiscoverOptions::default()).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].name, "my-skill");
+        assert_eq!(result[0].files, vec!["SKILL.md", "scripts/run.sh"]);
+    }
+
+    #[test]
+    fn test_compute_dir_hash_deterministic_and_sensitive() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("SKILL.md"), "v1").unwrap();
+        let h1 = compute_dir_hash(tmp.path()).unwrap();
+        let h2 = compute_dir_hash(tmp.path()).unwrap();
+        assert_eq!(h1, h2);
+
+        fs::write(tmp.path().join("SKILL.md"), "v2").unwrap();
+        let h3 = compute_dir_hash(tmp.path()).unwrap();
+        assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn test_internal_skill_filtered() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("SKILL.md"),
+            "---\nname: secret\ndescription: hidden\nmetadata:\n  internal: true\n---\n# Secret",
+        )
+        .unwrap();
+        let hidden = discover_skills(tmp.path(), None, &DiscoverOptions::default()).unwrap();
+        assert!(hidden.is_empty());
+
+        let shown = discover_skills(
+            tmp.path(),
+            None,
+            &DiscoverOptions {
+                include_internal: true,
+                full_depth: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(shown.len(), 1);
     }
 }

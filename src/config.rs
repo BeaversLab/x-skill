@@ -1,88 +1,161 @@
-use std::io::IsTerminal;
+use crate::constants::CONFIG_FILENAME;
+use crate::types::InstallMode;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-const LANGUAGE_KEY: &str = "LANGUAGE";
-
-/// Load environment variables from `~/.x-skill/.env`.
-/// Existing env vars are NOT overridden, giving us the priority:
-///   environment variable > .env value > code default
-pub fn load_dotenv() {
-    let path = dotenv_path();
-    let _ = dotenvy::from_path(&path);
+/// User-defined agent path entry inside `config.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomAgentConfig {
+    pub id: String,
+    pub display_name: String,
+    pub project_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detect_paths: Vec<String>,
 }
 
-/// Prompt the user to choose a language if not already configured.
-/// Shows the logo first, then the selection prompt.
-/// Writes the selection to `~/.x-skill/.env` so it persists.
-pub fn ensure_language() {
-    if std::env::var(LANGUAGE_KEY).is_ok() {
-        return;
-    }
+/// Persistent user/enterprise configuration (`~/.x-skill/config.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_mode: Option<InstallMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_agents: Vec<String>,
+    /// Reserved for Step 2: self-hosted private Skill Hub URL (e.g. x-skill-site).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_agents: Vec<CustomAgentConfig>,
+}
 
-    if !std::io::stdin().is_terminal() || std::env::var("CI").is_ok() {
-        std::env::set_var(LANGUAGE_KEY, "en");
-        return;
-    }
-
-    crate::output::show_logo();
-    println!();
-
-    let selected: Result<&str, _> = cliclack::select("Language / 语言")
-        .item("en", "English", "")
-        .item("zh", "中文", "")
-        .interact();
-
-    let lang = match selected {
-        Ok(v) => v,
-        Err(_) => {
-            std::env::set_var(LANGUAGE_KEY, "en");
-            return;
+/// Root configuration/state directory for x-skill.
+/// Override with `X_SKILL_HOME` for testing or enterprise environments.
+pub fn config_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("X_SKILL_HOME") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
         }
-    };
-
-    std::env::set_var(LANGUAGE_KEY, lang);
-    let _ = write_dotenv(LANGUAGE_KEY, lang);
-}
-
-pub fn dotenv_path() -> PathBuf {
-    dotenv_dir().join(".env")
-}
-
-fn dotenv_dir() -> PathBuf {
+    }
     dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("/"))
+        .unwrap_or_else(|| PathBuf::from("."))
         .join(".x-skill")
 }
 
-/// Write or update a key=value pair in `~/.x-skill/.env`.
-pub fn write_dotenv(key: &str, value: &str) -> std::io::Result<()> {
-    let dir = dotenv_dir();
-    std::fs::create_dir_all(&dir)?;
+pub fn config_path() -> PathBuf {
+    config_dir().join(CONFIG_FILENAME)
+}
 
-    let path = dir.join(".env");
-    let content = std::fs::read_to_string(&path).unwrap_or_default();
+pub fn load_config() -> AppConfig {
+    let path = config_path();
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return AppConfig::default();
+    };
+    serde_json::from_str(&content).unwrap_or_default()
+}
 
-    let mut found = false;
-    let mut lines: Vec<String> = content
-        .lines()
-        .map(|line| {
-            if line.starts_with(&format!("{key}=")) {
-                found = true;
-                format!("{key}={value}")
-            } else {
-                line.to_string()
+pub fn save_config(cfg: &AppConfig) -> anyhow::Result<()> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let content = serde_json::to_string_pretty(cfg)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, format!("{content}\n"))?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Resolve UI language without ever prompting or blocking CLI startup.
+/// Priority: `X_SKILL_LANG` > `config.language` > system locale (`LC_ALL`/`LC_MESSAGES`/`LANG`) > `"en"`.
+pub fn resolve_language(cfg: &AppConfig) -> &'static str {
+    if let Ok(env_lang) = std::env::var("X_SKILL_LANG") {
+        if let Some(normalized) = normalize_lang(&env_lang) {
+            return normalized;
+        }
+    }
+
+    if let Some(ref cfg_lang) = cfg.language {
+        if let Some(normalized) = normalize_lang(cfg_lang) {
+            return normalized;
+        }
+    }
+
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(var) {
+            if let Some(normalized) = normalize_lang(&val) {
+                return normalized;
             }
-        })
-        .collect();
-
-    if !found {
-        lines.push(format!("{key}={value}"));
+        }
     }
 
-    let mut output = lines.join("\n");
-    if !output.ends_with('\n') {
-        output.push('\n');
+    "en"
+}
+
+pub fn normalize_lang(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.starts_with("zh") {
+        Some("zh")
+    } else if lower.starts_with("en") {
+        Some("en")
+    } else {
+        None
+    }
+}
+
+/// Expand leading `~/` in user-configured paths.
+pub fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_lang() {
+        assert_eq!(normalize_lang("zh"), Some("zh"));
+        assert_eq!(normalize_lang("zh_CN.UTF-8"), Some("zh"));
+        assert_eq!(normalize_lang("en_US.UTF-8"), Some("en"));
+        assert_eq!(normalize_lang("en"), Some("en"));
+        assert_eq!(normalize_lang("fr_FR"), None);
+        assert_eq!(normalize_lang(""), None);
     }
 
-    std::fs::write(&path, output)
+    #[test]
+    fn test_app_config_roundtrip() {
+        let cfg = AppConfig {
+            language: Some("zh".into()),
+            default_mode: Some(InstallMode::Symlink),
+            default_agents: vec!["claude-code".into(), "cursor".into()],
+            hub_url: Some("https://skills.internal.corp".into()),
+            custom_agents: vec![CustomAgentConfig {
+                id: "corp-agent".into(),
+                display_name: "Corp Agent".into(),
+                project_dir: ".corp/skills".into(),
+                global_dir: Some("~/.corp/skills".into()),
+                detect_paths: vec!["~/.corp".into()],
+            }],
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let decoded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.language.as_deref(), Some("zh"));
+        assert_eq!(decoded.default_mode, Some(InstallMode::Symlink));
+        assert_eq!(decoded.custom_agents.len(), 1);
+        assert_eq!(
+            decoded.hub_url.as_deref(),
+            Some("https://skills.internal.corp")
+        );
+    }
 }

@@ -1,166 +1,293 @@
-use crate::constants::GIT_CLONE_TIMEOUT_SECS;
+use crate::constants::GIT_TIMEOUT_SECS;
 use crate::error::XSkillError;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
-pub async fn clone_repo(url: &str, ref_branch: Option<&str>) -> anyhow::Result<PathBuf> {
-    let timeout = Duration::from_secs(GIT_CLONE_TIMEOUT_SECS);
-
-    let result = tokio::time::timeout(timeout, clone_with_cli(url, ref_branch)).await;
-
-    match result {
-        Ok(Ok(path)) => Ok(path),
-        Ok(Err(e)) => Err(e),
-        Err(_) => anyhow::bail!(
-            "git clone timed out after {}s. Check your network connection.",
-            GIT_CLONE_TIMEOUT_SECS
-        ),
-    }
+/// A shallow-cloned repository backed by an RAII `TempDir`.
+/// Automatically cleaned up when dropped, even on errors or early returns.
+pub struct ClonedRepo {
+    _temp: tempfile::TempDir,
+    pub path: PathBuf,
+    pub commit: String,
 }
 
-/// Clone using the system `git` CLI, falling back to libgit2 if `git` is not found.
-async fn clone_with_cli(url: &str, ref_branch: Option<&str>) -> anyhow::Result<PathBuf> {
+/// Clone a git repository using the system `git` CLI (inherits SSH config, proxies,
+/// enterprise CA certificates, and credential helpers).
+pub fn clone_repo(url: &str, ref_branch: Option<&str>) -> anyhow::Result<ClonedRepo> {
     let temp_dir = tempfile::Builder::new().prefix("x-skill-").tempdir()?;
     let dest = temp_dir.path().to_path_buf();
 
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.args(["clone", "--depth", "1"]);
+    let (auth_url, secret) = inject_github_token(url);
+
+    let mut args = vec!["clone", "--depth", "1"];
     if let Some(branch) = ref_branch {
-        cmd.args(["--branch", branch]);
+        args.push("--branch");
+        args.push(branch);
+    }
+    args.push(&auth_url);
+
+    let dest_str = dest.to_string_lossy().to_string();
+    args.push(&dest_str);
+
+    let output = run_git(&args, None, Duration::from_secs(GIT_TIMEOUT_SECS), false)?;
+    if !output.success {
+        let msg = redact_secret(&output.stderr, secret.as_deref());
+        return Err(XSkillError::GitFailed { message: msg }.into());
     }
 
-    let auth_url = inject_token_if_available(url);
-    cmd.arg(&auth_url);
-    cmd.arg(&dest);
+    let commit = rev_parse_head(&dest)?;
 
-    cmd.stdout(std::process::Stdio::null());
-    cmd.stderr(std::process::Stdio::piped());
+    Ok(ClonedRepo {
+        _temp: temp_dir,
+        path: dest,
+        commit,
+    })
+}
 
-    match cmd.output().await {
-        Ok(output) if output.status.success() => {
-            let _ = temp_dir.keep();
-            Ok(dest)
+/// Query the latest commit SHA on a remote git repository without cloning.
+/// Works for GitHub, GitLab, self-hosted enterprise Git, SSH, and local `file://` remotes.
+pub fn ls_remote_commit(url: &str, ref_branch: Option<&str>) -> anyhow::Result<Option<String>> {
+    let (auth_url, secret) = inject_github_token(url);
+    let target_ref = ref_branch.unwrap_or("HEAD");
+
+    let args = ["ls-remote", &auth_url, target_ref];
+    let output = run_git(&args, None, Duration::from_secs(GIT_TIMEOUT_SECS), true)?;
+    if !output.success {
+        let msg = redact_secret(&output.stderr, secret.as_deref());
+        return Err(XSkillError::GitFailed { message: msg }.into());
+    }
+
+    // Prefer exact branch/tag match when multiple refs are returned (e.g. annotated tags).
+    let mut fallback: Option<String> = None;
+    for line in output.stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(sha) = parts.next() else { continue };
+        let Some(ref_name) = parts.next() else {
+            continue;
+        };
+
+        if fallback.is_none() {
+            fallback = Some(sha.to_string());
         }
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("git clone failed: {}", stderr.trim());
+
+        if let Some(branch) = ref_branch {
+            if ref_name == format!("refs/heads/{branch}")
+                || ref_name == format!("refs/tags/{branch}")
+                || ref_name == branch
+            {
+                return Ok(Some(sha.to_string()));
+            }
+        } else if ref_name == "HEAD" {
+            return Ok(Some(sha.to_string()));
         }
+    }
+
+    Ok(fallback)
+}
+
+fn rev_parse_head(repo_dir: &Path) -> anyhow::Result<String> {
+    let output = run_git(
+        &["rev-parse", "HEAD"],
+        Some(repo_dir),
+        Duration::from_secs(10),
+        true,
+    )?;
+    if !output.success {
+        return Err(XSkillError::GitFailed {
+            message: output.stderr,
+        }
+        .into());
+    }
+    Ok(output.stdout.trim().to_string())
+}
+
+struct GitOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_git(
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    non_interactive: bool,
+) -> anyhow::Result<GitOutput> {
+    let mut cmd = Command::new("git");
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    if non_interactive {
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+    }
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            drop(temp_dir);
-            clone_with_libgit2(url, ref_branch).await
+            return Err(XSkillError::GitNotFound.into());
         }
-        Err(e) => anyhow::bail!("failed to run git: {e}"),
-    }
-}
+        Err(e) => return Err(e.into()),
+    };
 
-/// Inject a GitHub token into HTTPS GitHub/GitLab URLs for private repo access.
-fn inject_token_if_available(url: &str) -> String {
-    if let Some(rest) = url.strip_prefix("https://github.com/") {
-        if let Some(token) = crate::http::get_github_token() {
-            return format!("https://x-access-token:{token}@github.com/{rest}");
-        }
-    }
-    url.to_string()
-}
-
-/// Fallback: clone using libgit2 (only reached when `git` CLI is not installed).
-async fn clone_with_libgit2(url: &str, ref_branch: Option<&str>) -> anyhow::Result<PathBuf> {
-    let url = url.to_string();
-    let ref_branch = ref_branch.map(|s| s.to_string());
-
-    let result =
-        tokio::task::spawn_blocking(move || clone_repo_libgit2(&url, ref_branch.as_deref())).await;
-
-    match result {
-        Ok(Ok(path)) => Ok(path),
-        Ok(Err(e)) => Err(e),
-        Err(e) => anyhow::bail!("git clone task panicked: {e}"),
-    }
-}
-
-fn clone_repo_libgit2(url: &str, ref_branch: Option<&str>) -> anyhow::Result<PathBuf> {
-    let temp_dir = tempfile::Builder::new().prefix("x-skill-").tempdir()?;
-    let dest = temp_dir.path().to_path_buf();
-
-    let mut fo = git2::FetchOptions::new();
-    fo.depth(1);
-
-    let mut callbacks = git2::RemoteCallbacks::new();
-    callbacks.credentials(|_url, username_from_url, allowed_types| {
-        if allowed_types.contains(git2::CredentialType::SSH_KEY) {
-            let user = username_from_url.unwrap_or("git");
-            return git2::Cred::ssh_key_from_agent(user);
-        }
-        if allowed_types.contains(git2::CredentialType::USER_PASS_PLAINTEXT) {
-            if let Some(token) = crate::http::get_github_token() {
-                return git2::Cred::userpass_plaintext("x-access-token", &token);
-            }
-        }
-        if allowed_types.contains(git2::CredentialType::DEFAULT) {
-            return git2::Cred::default();
-        }
-        Err(git2::Error::from_str("no authentication method available"))
+    // Drain stdout and stderr on background threads so pipes can never fill and deadlock.
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = pipe.read_to_string(&mut buf);
+            buf
+        })
     });
-    fo.remote_callbacks(callbacks);
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = pipe.read_to_string(&mut buf);
+            buf
+        })
+    });
 
-    let mut builder = git2::build::RepoBuilder::new();
-    builder.fetch_options(fo);
-    if let Some(branch) = ref_branch {
-        builder.branch(branch);
-    }
-
-    match builder.clone(url, &dest) {
-        Ok(_) => {
-            let _ = temp_dir.keep();
-            Ok(dest)
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(XSkillError::GitTimeout {
+                        secs: timeout.as_secs(),
+                    }
+                    .into());
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
         }
-        Err(e) => {
-            let msg = e.message().to_lowercase();
-            let is_auth = msg.contains("authentication failed")
-                || msg.contains("could not read username")
-                || msg.contains("permission denied")
-                || msg.contains("repository not found");
-            let is_timeout = msg.contains("timed out");
+    };
 
-            if is_auth {
-                Err(XSkillError::GitClone {
-                    url: url.to_string(),
-                    source: e,
-                    is_timeout: false,
-                    is_auth: true,
-                }
-                .into())
-            } else if is_timeout {
-                Err(XSkillError::GitClone {
-                    url: url.to_string(),
-                    source: e,
-                    is_timeout: true,
-                    is_auth: false,
-                }
-                .into())
-            } else {
-                Err(XSkillError::GitClone {
-                    url: url.to_string(),
-                    source: e,
-                    is_timeout: false,
-                    is_auth: false,
-                }
-                .into())
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    Ok(GitOutput {
+        success: status.success(),
+        stdout,
+        stderr,
+    })
+}
+
+fn github_token_from_env() -> Option<String> {
+    for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Ok(token) = std::env::var(key) {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
         }
     }
+    None
 }
 
-pub fn cleanup_temp_dir(dir: &std::path::Path) -> anyhow::Result<()> {
-    let temp_root = std::env::temp_dir();
-    let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let resolved_root = std::fs::canonicalize(&temp_root).unwrap_or(temp_root);
-    if !resolved.starts_with(&resolved_root) {
-        anyhow::bail!(
-            "refusing to delete directory outside temp: {}",
-            dir.display()
-        );
+fn inject_github_token(url: &str) -> (String, Option<String>) {
+    if let Some(rest) = url.strip_prefix("https://github.com/") {
+        if let Some(token) = github_token_from_env() {
+            let auth_url = format!("https://x-access-token:{token}@github.com/{rest}");
+            return (auth_url, Some(token));
+        }
     }
-    std::fs::remove_dir_all(dir)?;
-    Ok(())
+    (url.to_string(), None)
+}
+
+fn redact_secret(text: &str, secret: Option<&str>) -> String {
+    match secret {
+        Some(s) if !s.is_empty() => text.replace(s, "***"),
+        _ => text.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_redact_secret() {
+        let err =
+            "fatal: repository 'https://x-access-token:ghp_secret123@github.com/a/b.git' not found";
+        let redacted = redact_secret(err, Some("ghp_secret123"));
+        assert!(!redacted.contains("ghp_secret123"));
+        assert!(redacted.contains("***"));
+    }
+
+    #[test]
+    fn test_clone_and_ls_remote_local_git_repo() {
+        // Create a real local git repository to test clone + rev-parse + ls-remote offline.
+        let origin = tempfile::tempdir().unwrap();
+        let work = origin.path().join("repo");
+        std::fs::create_dir_all(&work).unwrap();
+
+        assert!(Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(&work)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&work)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&work)
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        std::fs::write(
+            work.join("SKILL.md"),
+            "---\nname: git-test\ndescription: From git\n---\n# Git Test\n",
+        )
+        .unwrap();
+
+        assert!(Command::new("git")
+            .args(["add", "."])
+            .current_dir(&work)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&work)
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        let url = format!("file://{}", work.display());
+        let cloned = clone_repo(&url, Some("main")).unwrap();
+        assert!(cloned.path.join("SKILL.md").exists());
+        assert_eq!(cloned.commit.len(), 40);
+
+        let remote_sha = ls_remote_commit(&url, Some("main")).unwrap();
+        assert_eq!(remote_sha.as_deref(), Some(cloned.commit.as_str()));
+
+        let cloned_path = cloned.path.clone();
+        drop(cloned);
+        assert!(!cloned_path.exists(), "TempDir should clean up on drop");
+    }
 }

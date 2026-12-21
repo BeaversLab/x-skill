@@ -1,136 +1,242 @@
-use crate::agents::{build_agent_configs, get_agent_config};
+use crate::agents::{build_agent_configs, find_agent};
+use crate::config::AppConfig;
+use crate::constants::SKILL_MD;
 use crate::error::XSkillError;
-use crate::installer::sanitize_name;
+use crate::installer::{
+    canonical_store_root, paths_equal, remove_path_safely, sanitize_name,
+    store_has_external_references,
+};
+use crate::lock;
 use crate::output;
-use crate::skill_lock;
+use crate::prompts::{self, SelectItem};
 use crate::t;
+use crate::types::{AgentConfig, Scope};
 use console::style;
+use std::collections::BTreeSet;
 use std::fs;
-use std::io::IsTerminal;
+use std::path::Path;
 
-pub async fn run(
+pub fn run(
     skill: Option<&str>,
-    agent: Option<&str>,
-    global: bool,
+    agent_filter: Option<&str>,
+    scope: Scope,
     yes: bool,
+    cfg: &AppConfig,
 ) -> anyhow::Result<()> {
     output::show_logo();
     println!();
 
-    let configs = build_agent_configs();
+    let project_root = std::env::current_dir()?;
+    let configs = build_agent_configs(cfg, &project_root);
+    let mut current_lock = lock::read_lock(scope, &project_root);
 
-    // Read current lock
-    let mut lock = skill_lock::read_skill_lock().await;
+    // Collect all installed skill keys from BOTH lock file and disk scan
+    let installed_keys = collect_installed_keys(&current_lock, &configs, scope, &project_root);
 
-    if lock.skills.is_empty() {
+    if installed_keys.is_empty() {
         cliclack::log::warning(t!("no_skills_installed"))?;
         return Ok(());
     }
 
-    // Determine which skills to remove
-    let skill_names: Vec<String> = if let Some(name) = skill {
-        let sanitized = sanitize_name(name);
-        if !lock.skills.contains_key(&sanitized) {
-            return Err(XSkillError::SkillNotFound(name.to_string()).into());
-        }
-        vec![sanitized]
-    } else if yes {
-        lock.skills.keys().cloned().collect()
-    } else {
-        // Interactive: list skills for selection
-        println!("  {}:", t!("installed_skills"));
-        for (i, name) in lock.skills.keys().enumerate() {
-            println!("  {} {}", style(format!("{}.", i + 1)).dim(), name);
-        }
-        println!("\n  {}", t!("remove_specify_name"));
-        return Ok(());
-    };
-
-    // Determine target agents
-    let target_agents: Vec<_> = if let Some(agent_name) = agent {
-        match get_agent_config(&configs, agent_name) {
-            Some(cfg) => vec![cfg],
-            None => return Err(XSkillError::AgentNotFound(agent_name.to_string()).into()),
+    // Validate optional --agent filter
+    let target_agents: Vec<&AgentConfig> = if let Some(agent_id) = agent_filter {
+        match find_agent(&configs, agent_id) {
+            Some(a) => vec![a],
+            None => return Err(XSkillError::AgentNotFound(agent_id.to_string()).into()),
         }
     } else {
         configs.iter().collect()
     };
 
+    // Determine skills to remove
+    let skill_keys: Vec<String> = if let Some(name) = skill {
+        let sanitized = sanitize_name(name);
+        if !installed_keys.contains(&sanitized) {
+            return Err(XSkillError::SkillNotFound(name.to_string()).into());
+        }
+        vec![sanitized]
+    } else if yes {
+        installed_keys.iter().cloned().collect()
+    } else if prompts::is_interactive() {
+        let items: Vec<SelectItem<String>> = installed_keys
+            .iter()
+            .map(|k| {
+                let hint = current_lock
+                    .skills
+                    .get(k)
+                    .map(|e| e.agents.join(", "))
+                    .unwrap_or_default();
+                SelectItem {
+                    label: k.clone(),
+                    hint,
+                    value: k.clone(),
+                }
+            })
+            .collect();
+        let chosen = prompts::multiselect(&t!("select_skills_remove"), &items, &[])?;
+        if chosen.is_empty() {
+            cliclack::outro_cancel(t!("cancelled"))?;
+            return Ok(());
+        }
+        chosen
+    } else {
+        println!("  {}:", t!("installed_skills"));
+        for (i, key) in installed_keys.iter().enumerate() {
+            println!("  {} {}", style(format!("{}.", i + 1)).dim(), key);
+        }
+        println!("\n  {}", t!("remove_specify_name"));
+        return Ok(());
+    };
+
     // Confirmation
-    if !yes && std::io::stdin().is_terminal() {
-        println!("\n  {}", t!("will_remove", "count" => skill_names.len()));
-        for name in &skill_names {
-            println!("  {} {}", style("•").red(), name);
+    if !yes && prompts::is_interactive() {
+        println!("\n  {}", t!("will_remove", "count" => skill_keys.len()));
+        for key in &skill_keys {
+            println!("  {} {}", style("•").red(), key);
         }
         println!();
-        let should_continue = cliclack::confirm(t!("confirm_continue"))
+        let confirmed = cliclack::confirm(t!("confirm_continue"))
             .initial_value(false)
             .interact()?;
-        if !should_continue {
+        if !confirmed {
             cliclack::outro_cancel(t!("cancelled"))?;
             return Ok(());
         }
     }
 
-    // Remove skills
-    let mut removed = 0;
-    for skill_name in &skill_names {
-        for agent in &target_agents {
-            let skill_dir = if global {
-                agent.global_skills_dir.as_ref().map(|d| d.join(skill_name))
-            } else {
-                Some(std::path::PathBuf::from(agent.skills_dir).join(skill_name))
-            };
+    let store_root = canonical_store_root(scope, &project_root);
+    let mut removed_locations = 0usize;
 
-            if let Some(dir) = skill_dir {
-                if dir.exists() {
-                    if let Err(e) = fs::remove_dir_all(&dir) {
-                        cliclack::log::error(t!(
-                            "remove_failed",
-                            "skill" => skill_name,
-                            "agent" => agent.display_name,
-                            "error" => e
-                        ))?;
-                    } else {
-                        removed += 1;
+    for key in &skill_keys {
+        let store_dir = store_root.join(key);
+
+        if let Some(only_agent_id) = agent_filter {
+            // Selective removal from one agent only
+            let agent = target_agents[0];
+            if let Some(base) = agent.skills_dir(scope, &project_root) {
+                let target_dir = base.join(key);
+                let is_store_dir = paths_equal(&target_dir, &store_dir);
+
+                if !is_store_dir {
+                    match remove_path_safely(&target_dir) {
+                        Ok(true) => removed_locations += 1,
+                        Ok(false) => {}
+                        Err(e) => {
+                            cliclack::log::error(t!(
+                                "remove_failed",
+                                "skill" => key,
+                                "agent" => &agent.display_name,
+                                "error" => e
+                            ))?;
+                        }
                     }
                 }
             }
-        }
 
-        // Also remove from canonical dir
-        let canonical = if global {
-            dirs::home_dir()
-                .unwrap_or_default()
-                .join(".agents/skills")
-                .join(skill_name)
+            // Update lock entry's agents list
+            let mut still_used_by_store_agent = false;
+            if let Some(entry) = current_lock.skills.get_mut(key) {
+                entry
+                    .agents
+                    .retain(|id| !id.eq_ignore_ascii_case(only_agent_id));
+
+                // Check if any remaining agent still lives directly in canonical store
+                for rem_id in &entry.agents {
+                    if let Some(rem_agent) = find_agent(&configs, rem_id) {
+                        if let Some(base) = rem_agent.skills_dir(scope, &project_root) {
+                            if paths_equal(&base.join(key), &store_dir) {
+                                still_used_by_store_agent = true;
+                            }
+                        }
+                    }
+                }
+
+                if entry.agents.is_empty() {
+                    current_lock.skills.remove(key);
+                }
+            }
+
+            // Remove canonical store copy only when no remaining agent references it
+            if !still_used_by_store_agent
+                && !store_has_external_references(key, &store_dir, &configs, scope, &project_root)
+                && !current_lock.skills.contains_key(key)
+            {
+                if let Ok(true) = remove_path_safely(&store_dir) {
+                    removed_locations += 1;
+                }
+            }
         } else {
-            std::path::PathBuf::from(".agents/skills").join(skill_name)
-        };
-        let _ = fs::remove_dir_all(&canonical);
+            // Full removal across all agents + canonical store
+            for agent in &target_agents {
+                let Some(base) = agent.skills_dir(scope, &project_root) else {
+                    continue;
+                };
+                let target_dir = base.join(key);
+                if paths_equal(&target_dir, &store_dir) {
+                    continue;
+                }
+                match remove_path_safely(&target_dir) {
+                    Ok(true) => removed_locations += 1,
+                    Ok(false) => {}
+                    Err(e) => {
+                        cliclack::log::error(t!(
+                            "remove_failed",
+                            "skill" => key,
+                            "agent" => &agent.display_name,
+                            "error" => e
+                        ))?;
+                    }
+                }
+            }
 
-        // Remove from lock
-        lock.skills.remove(skill_name);
+            if let Ok(true) = remove_path_safely(&store_dir) {
+                removed_locations += 1;
+            }
+
+            current_lock.skills.remove(key);
+        }
     }
 
-    // Write updated lock
-    let _ = skill_lock::write_skill_lock(&lock).await;
+    lock::write_lock(scope, &project_root, &current_lock)?;
 
     cliclack::log::success(t!(
         "removed_success",
-        "skills" => skill_names.len(),
-        "locations" => removed
+        "skills" => skill_keys.len(),
+        "locations" => removed_locations
     ))?;
 
-    // Telemetry
-    if !crate::telemetry::is_telemetry_disabled() {
-        let mut params = std::collections::HashMap::new();
-        params.insert("skills".into(), skill_names.join(","));
-        if global {
-            params.insert("global".into(), "1".into());
+    Ok(())
+}
+
+fn collect_installed_keys(
+    lock_file: &crate::types::LockFile,
+    configs: &[AgentConfig],
+    scope: Scope,
+    project_root: &Path,
+) -> BTreeSet<String> {
+    let mut keys: BTreeSet<String> = lock_file.skills.keys().cloned().collect();
+
+    let mut dirs_to_scan: Vec<_> = configs
+        .iter()
+        .filter_map(|c| c.skills_dir(scope, project_root))
+        .collect();
+    dirs_to_scan.push(canonical_store_root(scope, project_root));
+
+    for dir in dirs_to_scan {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let is_broken_link = meta.file_type().is_symlink() && !path.exists();
+            if is_broken_link || (path.is_dir() && path.join(SKILL_MD).is_file()) {
+                keys.insert(entry.file_name().to_string_lossy().to_string());
+            }
         }
-        crate::telemetry::track("remove", params);
     }
 
-    Ok(())
+    keys
 }
