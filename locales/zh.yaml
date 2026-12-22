@@ -3,7 +3,9 @@
 # --- 横幅 (output.rs) ---
 banner_tagline: "私有优先的本地 AI 智能体技能管理器"
 banner_usage: "用法："
-banner_add: "从本地路径或 Git 仓库安装技能"
+banner_add: "从本地路径、Git 或 Skill Hub 安装技能"
+banner_find: "在已配置的 Skill Hub 中检索技能"
+banner_publish: "将本地技能打包发布到 Skill Hub"
 banner_list: "列出已安装的技能"
 banner_remove: "移除已安装的技能"
 banner_check: "检查技能更新"
@@ -94,3 +96,16 @@ created: "已创建 {path}"
 # --- 配置 (config.rs) ---
 config_mode_prompt: "默认安装方式"
 config_saved: "配置已保存到 {path}"
+
+# --- Skill Hub (find.rs, publish.rs, add.rs) ---
+hub_searching: "正在检索 Skill Hub ({hub})..."
+hub_search_failed: "Skill Hub 检索失败"
+hub_no_results: "未找到匹配的技能。"
+hub_results_found: "找到 {count} 个匹配技能 ({method})"
+hub_downloading: "正在从 {hub} 下载 hub:{slug}..."
+hub_download_complete: "托管技能包下载并校验完成"
+hub_download_failed: "下载托管技能包失败"
+hub_publishing: "正在发布技能包到 {hub}..."
+hub_publish_success: "已成功发布 {slug} 到 Skill Hub"
+hub_publish_failed: "发布技能包失败"
+hub_install_hint: "安装命令："

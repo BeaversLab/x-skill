@@ -32,4 +32,10 @@ pub enum XSkillError {
         agent: String,
         reason: String,
     },
+
+    #[error("Skill Hub URL is not configured; run `x-skill config --hub-url <url>` or set X_SKILL_HUB_URL")]
+    HubNotConfigured,
+
+    #[error("Skill Hub request failed: {0}")]
+    HubRequest(String),
 }

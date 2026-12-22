@@ -18,7 +18,7 @@ pub enum InstallMode {
     Copy,
 }
 
-/// Supported source kinds for private-first local & Git skill management.
+/// Supported source kinds for private-first local, Git, and Skill Hub management.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SourceType {
@@ -27,6 +27,7 @@ pub enum SourceType {
     Gitlab,
     #[default]
     Git,
+    Hub,
 }
 
 /// Result of parsing a user-supplied source string.

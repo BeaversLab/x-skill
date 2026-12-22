@@ -335,3 +335,271 @@ fn test_git_full_lifecycle_add_check_update_install() {
     let restored = fs::read_to_string(project.join(".claude/skills/alpha/SKILL.md")).unwrap();
     assert!(restored.contains("# Alpha v2"));
 }
+
+#[test]
+fn test_hub_full_lifecycle_find_publish_add_check_update_install() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    fn build_tar_gz_and_hash(body: &str) -> (Vec<u8>, String) {
+        let skill_md = format!("---\nname: hub-demo\ndescription: Hosted hub demo\n---\n{body}\n");
+        let bytes = skill_md.as_bytes();
+        let mut h = Sha256::new();
+        h.update(b"SKILL.md");
+        h.update([0u8]);
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+        let sha = format!("{:x}", h.finalize());
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut tb = tar::Builder::new(&mut enc);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(bytes.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tb.append_data(&mut hdr, "SKILL.md", bytes).unwrap();
+            tb.finish().unwrap();
+        }
+        (enc.finish().unwrap(), sha)
+    }
+
+    let (v1_tar, v1_sha) = build_tar_gz_and_hash("# Hub v1");
+    let (v2_tar, v2_sha) = build_tar_gz_and_hash("# Hub v2");
+
+    struct MockState {
+        tar_bytes: Vec<u8>,
+        sha: String,
+        saw_bearer: bool,
+        saw_admin_publish: bool,
+    }
+    let state = Arc::new(Mutex::new(MockState {
+        tar_bytes: v1_tar,
+        sha: v1_sha,
+        saw_bearer: false,
+        saw_admin_publish: false,
+    }));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_state = Arc::clone(&state);
+
+    // Lightweight single-threaded HTTP/1.1 mock server for the duration of the test
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut data = Vec::new();
+            let mut tmp_buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+
+            while let Ok(n) = stream.read(&mut tmp_buf) {
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&tmp_buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let hdr_str = String::from_utf8_lossy(&data[..end]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if data.len() >= end + content_len {
+                        break;
+                    }
+                }
+            }
+            if data.is_empty() {
+                continue;
+            }
+            let hdr_len = header_end.unwrap_or(data.len());
+            let raw = String::from_utf8_lossy(&data[..hdr_len]);
+            let first_line = raw.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("");
+
+            let has_bearer = raw
+                .to_ascii_lowercase()
+                .contains("authorization: bearer pat_enterprise_999");
+            let has_admin = raw
+                .to_ascii_lowercase()
+                .contains("x-admin-key: secret-admin");
+
+            let mut st = server_state.lock().unwrap();
+            if has_bearer {
+                st.saw_bearer = true;
+            }
+
+            if method == "GET" && path.starts_with("/api/search") {
+                let body = r#"{"results":[{"slug":"hub-demo","name":"hub-demo","one_line_value_zh":"托管演示","one_line_value_en":"Hosted demo skill","description_zh":"演示","description_en":"Demo","source_type":"hosted","source":"hosted","tags":["demo"],"install_count":5,"ai_score":91.0,"security_risk":"safe","has_package":true}],"method":"hybrid"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else if method == "POST" && path == "/api/admin/skills/upload" {
+                if has_admin {
+                    st.saw_admin_publish = true;
+                    let body = format!(
+                        r#"{{"slug":"hub-demo","content_hash":"{}","files":["SKILL.md"],"message":"stored"}}"#,
+                        st.sha
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"error\":\"invalid key\"}");
+                }
+            } else if method == "GET" && path == "/api/skills/hub-demo/download" {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nX-Content-SHA256: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    st.sha,
+                    st.tar_bytes.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&st.tar_bytes);
+            } else if method == "GET" && path == "/api/skills/hub-demo" {
+                let body = format!(
+                    r#"{{"slug":"hub-demo","name":"hub-demo","content_hash":"{}","has_package":true,"security_risk":"safe","ai_score":91.0}}"#,
+                    st.sha
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cfg_home = home.join(".x-skill");
+    let project = tmp.path().join("project");
+    let local_pkg = tmp.path().join("publish-src");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    create_skill_dir(&local_pkg, "hub-demo", "Hosted hub demo", "# Hub v1");
+
+    // 1. Without hub_url configured, `find` fails with clear guidance
+    x_skill(&home, &cfg_home)
+        .args(["find", "demo"])
+        .current_dir(&project)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Skill Hub URL is not configured"));
+
+    // 2. Configure Hub URL + PAT token
+    let hub_url = format!("http://{addr}");
+    x_skill(&home, &cfg_home)
+        .args([
+            "config",
+            "--hub-url",
+            &hub_url,
+            "--hub-token",
+            "pat_enterprise_999",
+        ])
+        .current_dir(&project)
+        .assert()
+        .success();
+
+    // 3. `find` queries mock Hub with Bearer token
+    x_skill(&home, &cfg_home)
+        .args(["find", "demo", "--risk", "safe"])
+        .current_dir(&project)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("x-skill add hub:hub-demo"));
+
+    // 4. `publish` uploads local skill package with admin key
+    x_skill(&home, &cfg_home)
+        .args([
+            "publish",
+            &local_pkg.to_string_lossy(),
+            "--slug",
+            "hub-demo",
+            "--admin-key",
+            "secret-admin",
+        ])
+        .current_dir(&project)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("x-skill add hub:hub-demo"));
+
+    // 5. `add hub:hub-demo` downloads, verifies SHA-256, and installs
+    x_skill(&home, &cfg_home)
+        .args(["add", "hub:hub-demo", "-a", "claude-code", "-y"])
+        .current_dir(&project)
+        .assert()
+        .success();
+    let v1_installed =
+        fs::read_to_string(project.join(".claude/skills/hub-demo/SKILL.md")).unwrap();
+    assert!(v1_installed.contains("# Hub v1"));
+
+    // 6. Publish v2 on mock Hub -> `check` detects update -> `update` upgrades cleanly
+    {
+        let mut st = state.lock().unwrap();
+        st.tar_bytes = v2_tar;
+        st.sha = v2_sha;
+    }
+
+    x_skill(&home, &cfg_home)
+        .arg("check")
+        .current_dir(&project)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("has updates"));
+
+    x_skill(&home, &cfg_home)
+        .arg("update")
+        .current_dir(&project)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Updated hub-demo"));
+
+    let v2_installed =
+        fs::read_to_string(project.join(".claude/skills/hub-demo/SKILL.md")).unwrap();
+    assert!(v2_installed.contains("# Hub v2"));
+
+    // 7. Wipe and restore from ./skills-lock.json via `x-skill install`
+    fs::remove_dir_all(project.join(".agents")).unwrap();
+    fs::remove_dir_all(project.join(".claude")).unwrap();
+    x_skill(&home, &cfg_home)
+        .arg("install")
+        .current_dir(&project)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Restored hub-demo"));
+    assert!(project.join(".claude/skills/hub-demo/SKILL.md").is_file());
+
+    let st = state.lock().unwrap();
+    assert!(
+        st.saw_bearer,
+        "expected Bearer token header on Hub requests"
+    );
+    assert!(st.saw_admin_publish, "expected X-Admin-Key on publish");
+}

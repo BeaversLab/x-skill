@@ -3,6 +3,7 @@ use crate::commands::update::reinstall_entry;
 use crate::config::AppConfig;
 use crate::error::XSkillError;
 use crate::git;
+use crate::hub::HubClient;
 use crate::installer::sanitize_name;
 use crate::lock;
 use crate::output;
@@ -35,11 +36,13 @@ pub fn run(cfg: &AppConfig) -> anyhow::Result<()> {
     );
 
     let mut local_keys: Vec<String> = Vec::new();
+    let mut hub_keys: Vec<String> = Vec::new();
     let mut git_groups: BTreeMap<(String, Option<String>), Vec<String>> = BTreeMap::new();
 
     for (key, entry) in &current_lock.skills {
         match entry.source_type {
             SourceType::Local => local_keys.push(key.clone()),
+            SourceType::Hub => hub_keys.push(key.clone()),
             _ => {
                 git_groups
                     .entry((entry.url.clone(), entry.ref_branch.clone()))
@@ -77,7 +80,44 @@ pub fn run(cfg: &AppConfig) -> anyhow::Result<()> {
         }
     }
 
-    // 2. Restore Git skills (clone each repo once)
+    // 2. Restore Hub hosted skills
+    if !hub_keys.is_empty() {
+        let hub = HubClient::from_config(cfg)?;
+        for key in &hub_keys {
+            let entry = &current_lock.skills[key];
+            match hub.download_package(&entry.url) {
+                Ok(pkg) => {
+                    match reinstall_entry(
+                        &pkg.path,
+                        key,
+                        entry,
+                        &configs,
+                        Scope::Project,
+                        &project_root,
+                    ) {
+                        Ok(()) => {
+                            success_count += 1;
+                            cliclack::log::success(
+                                t!("skill_installed", "name" => style(key).bold()),
+                            )?;
+                        }
+                        Err(e) => {
+                            fail_count += 1;
+                            cliclack::log::error(
+                                t!("skill_install_failed", "name" => key, "error" => e),
+                            )?;
+                        }
+                    }
+                }
+                Err(e) => {
+                    fail_count += 1;
+                    cliclack::log::error(t!("skill_install_failed", "name" => key, "error" => e))?;
+                }
+            }
+        }
+    }
+
+    // 3. Restore Git skills (clone each repo once)
     for ((url, ref_branch), keys) in git_groups {
         let spinner = cliclack::spinner();
         spinner.start(t!("clone_start", "url" => &url));

@@ -2,6 +2,7 @@ use crate::agents::{build_agent_configs, detect_installed_agents, find_agent};
 use crate::config::AppConfig;
 use crate::error::XSkillError;
 use crate::git;
+use crate::hub::HubClient;
 use crate::installer::{self, canonical_store_root, paths_equal, sanitize_name};
 use crate::lock;
 use crate::output;
@@ -22,8 +23,8 @@ pub fn run(source: &str, opts: &AddOptions, cfg: &AppConfig) -> anyhow::Result<(
     let project_root = std::env::current_dir()?;
     let parsed = source_parser::parse_source(source)?;
 
-    // Resolve source directory (RAII ClonedRepo guarantees cleanup on all exit paths)
-    let (skills_root, commit_sha, _cloned_guard) = match parsed.source_type {
+    // Resolve source directory (RAII guards guarantee temp dir cleanup on all exit paths)
+    let (skills_root, commit_sha, _cloned_guard, _hub_guard) = match parsed.source_type {
         SourceType::Local => {
             let local_path = parsed
                 .local_path
@@ -32,7 +33,23 @@ pub fn run(source: &str, opts: &AddOptions, cfg: &AppConfig) -> anyhow::Result<(
             if !local_path.exists() {
                 return Err(XSkillError::LocalPathNotFound(local_path.clone()).into());
             }
-            (local_path.clone(), None, None)
+            (local_path.clone(), None, None, None)
+        }
+        SourceType::Hub => {
+            let hub = HubClient::from_config(cfg)?;
+            let spinner = cliclack::spinner();
+            spinner.start(t!("hub_downloading", "slug" => &parsed.url, "hub" => hub.base_url()));
+            match hub.download_package(&parsed.url) {
+                Ok(pkg) => {
+                    spinner.stop(t!("hub_download_complete"));
+                    let dir = pkg.path.clone();
+                    (dir, None, None, Some(pkg))
+                }
+                Err(e) => {
+                    spinner.error(t!("hub_download_failed"));
+                    return Err(e);
+                }
+            }
         }
         _ => {
             let spinner = cliclack::spinner();
@@ -42,7 +59,7 @@ pub fn run(source: &str, opts: &AddOptions, cfg: &AppConfig) -> anyhow::Result<(
                     spinner.stop(t!("clone_complete"));
                     let dir = cloned.path.clone();
                     let sha = cloned.commit.clone();
-                    (dir, Some(sha), Some(cloned))
+                    (dir, Some(sha), Some(cloned), None)
                 }
                 Err(e) => {
                     spinner.error(t!("clone_failed"));

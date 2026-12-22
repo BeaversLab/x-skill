@@ -2,6 +2,7 @@ use crate::agents::{build_agent_configs, find_agent};
 use crate::config::AppConfig;
 use crate::error::XSkillError;
 use crate::git;
+use crate::hub::HubClient;
 use crate::installer::{self, sanitize_name};
 use crate::lock;
 use crate::output;
@@ -25,7 +26,6 @@ pub fn run(skill_filter: Option<&str>, scope: Scope, cfg: &AppConfig) -> anyhow:
         return Ok(());
     }
 
-    // Select target skill keys to check/update
     let target_keys: Vec<String> = if let Some(name) = skill_filter {
         let key = sanitize_name(name);
         if !current_lock.skills.contains_key(&key) {
@@ -39,9 +39,12 @@ pub fn run(skill_filter: Option<&str>, scope: Scope, cfg: &AppConfig) -> anyhow:
     let spinner = cliclack::spinner();
     spinner.start(t!("checking_updates", "count" => target_keys.len()));
 
-    // Partition targets into local updates vs git repos grouped by (url, ref_branch)
     let mut local_updates: Vec<String> = Vec::new();
+    let mut hub_updates: Vec<String> = Vec::new();
     let mut git_groups: BTreeMap<(String, Option<String>), Vec<String>> = BTreeMap::new();
+    let mut check_errors = 0usize;
+
+    let hub_client = HubClient::from_config(cfg).ok();
 
     for key in &target_keys {
         let entry = &current_lock.skills[key];
@@ -54,6 +57,22 @@ pub fn run(skill_filter: Option<&str>, scope: Scope, cfg: &AppConfig) -> anyhow:
                             local_updates.push(key.clone());
                         }
                     }
+                }
+            }
+            SourceType::Hub => {
+                if let Some(ref hub) = hub_client {
+                    match hub.get_skill(&entry.url) {
+                        Ok(detail)
+                            if !detail.content_hash.is_empty()
+                                && detail.content_hash != entry.content_hash =>
+                        {
+                            hub_updates.push(key.clone());
+                        }
+                        Ok(_) => {}
+                        Err(_) => check_errors += 1,
+                    }
+                } else {
+                    check_errors += 1;
                 }
             }
             _ => {
@@ -71,9 +90,7 @@ pub fn run(skill_filter: Option<&str>, scope: Scope, cfg: &AppConfig) -> anyhow:
         keys: Vec<String>,
     }
 
-    // Check which git repos actually have newer commits
     let mut outdated_git_groups: Vec<OutdatedGitGroup> = Vec::new();
-    let mut check_errors = 0usize;
 
     for ((url, ref_branch), keys) in git_groups {
         match git::ls_remote_commit(&url, ref_branch.as_deref()) {
@@ -100,6 +117,7 @@ pub fn run(skill_filter: Option<&str>, scope: Scope, cfg: &AppConfig) -> anyhow:
     }
 
     let total_to_update = local_updates.len()
+        + hub_updates.len()
         + outdated_git_groups
             .iter()
             .map(|g| g.keys.len())
@@ -150,7 +168,37 @@ pub fn run(skill_filter: Option<&str>, scope: Scope, cfg: &AppConfig) -> anyhow:
         }
     }
 
-    // 2. Apply git updates (clone each repo ONCE!)
+    // 2. Apply Hub hosted package updates
+    if !hub_updates.is_empty() {
+        let hub = HubClient::from_config(cfg)?;
+        for key in &hub_updates {
+            let entry = current_lock.skills[key].clone();
+            match hub.download_package(&entry.url) {
+                Ok(pkg) => {
+                    match reinstall_entry(&pkg.path, key, &entry, &configs, scope, &project_root) {
+                        Ok(()) => {
+                            if let Some(slot) = current_lock.skills.get_mut(key) {
+                                slot.content_hash = pkg.content_hash;
+                                slot.updated_at = now.clone();
+                            }
+                            updated_count += 1;
+                            cliclack::log::success(t!("updated", "name" => style(key).bold()))?;
+                        }
+                        Err(e) => {
+                            fail_count += 1;
+                            cliclack::log::error(t!("update_failed", "name" => key, "error" => e))?;
+                        }
+                    }
+                }
+                Err(e) => {
+                    fail_count += 1;
+                    cliclack::log::error(t!("update_failed", "name" => key, "error" => e))?;
+                }
+            }
+        }
+    }
+
+    // 3. Apply Git updates (clone each repo ONCE!)
     for OutdatedGitGroup {
         url,
         ref_branch,
@@ -208,7 +256,6 @@ pub fn run(skill_filter: Option<&str>, scope: Scope, cfg: &AppConfig) -> anyhow:
 
             let new_hash = compute_dir_hash(&skill.path).unwrap_or_default();
 
-            // Even if repo commit moved, check if this specific skill's files changed.
             if !new_hash.is_empty() && new_hash == entry.content_hash {
                 if let Some(slot) = current_lock.skills.get_mut(key) {
                     slot.commit = Some(cloned.commit.clone());

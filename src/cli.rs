@@ -13,10 +13,10 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Install skills from a local path or Git repository
+    /// Install skills from a local path, Git repository, or configured Skill Hub (`hub:<slug>`)
     #[command(visible_alias = "a")]
     Add {
-        /// Source to install from (local path, GitHub/GitLab shorthand, or any Git URL)
+        /// Source to install from (local path, Git URL/shorthand, or `hub:<slug>`)
         source: String,
 
         /// Install to user-global scope
@@ -50,6 +50,48 @@ pub enum Commands {
         /// Copy files directly instead of creating symlinks
         #[arg(long)]
         copy: bool,
+    },
+
+    /// Search skills from the configured Skill Hub
+    #[command(visible_aliases = ["search", "f", "s"])]
+    Find {
+        /// Search query (keywords or natural language task description)
+        #[arg(num_args = 0..)]
+        query: Vec<String>,
+
+        /// Filter by tag slug
+        #[arg(short, long)]
+        tag: Option<String>,
+
+        /// Filter by security risk level(s), comma-separated (e.g. safe,low)
+        #[arg(short, long)]
+        risk: Option<String>,
+
+        /// Maximum number of results
+        #[arg(short, long, default_value_t = 10)]
+        limit: usize,
+
+        /// Output raw JSON response
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Pack and publish a local skill directory to the configured Skill Hub
+    Publish {
+        /// Path to the skill directory containing SKILL.md (defaults to current directory)
+        path: Option<String>,
+
+        /// Explicit slug to create or update on the Hub
+        #[arg(long)]
+        slug: Option<String>,
+
+        /// Override display name
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Hub Admin API key (or set X_SKILL_ADMIN_KEY)
+        #[arg(long)]
+        admin_key: Option<String>,
     },
 
     /// List installed skills
@@ -111,7 +153,7 @@ pub enum Commands {
         name: Option<String>,
     },
 
-    /// View or modify x-skill configuration (language, defaults, private hub URL)
+    /// View or modify x-skill configuration (language, defaults, Skill Hub URL/token)
     Config {
         /// Show current configuration as JSON
         #[arg(long)]
@@ -125,8 +167,12 @@ pub enum Commands {
         #[arg(long)]
         mode: Option<String>,
 
-        /// Set private Skill Hub URL (pass empty string "" to clear)
+        /// Set Skill Hub URL (pass empty string "" to clear)
         #[arg(long)]
         hub_url: Option<String>,
+
+        /// Set Skill Hub Bearer token / PAT (pass empty string "" to clear)
+        #[arg(long)]
+        hub_token: Option<String>,
     },
 }

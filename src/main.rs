@@ -6,6 +6,7 @@ mod constants;
 mod error;
 mod frontmatter;
 mod git;
+mod hub;
 mod i18n;
 mod installer;
 mod lock;
@@ -49,6 +50,35 @@ fn main() -> anyhow::Result<()> {
             };
             commands::add::run(&source, &opts, &app_cfg)?;
         }
+        Some(Commands::Find {
+            query,
+            tag,
+            risk,
+            limit,
+            json,
+        }) => {
+            let joined = query.join(" ");
+            let q = if joined.trim().is_empty() {
+                None
+            } else {
+                Some(joined.as_str())
+            };
+            commands::find::run(q, tag.as_deref(), risk.as_deref(), limit, json, &app_cfg)?;
+        }
+        Some(Commands::Publish {
+            path,
+            slug,
+            name,
+            admin_key,
+        }) => {
+            commands::publish::run(
+                path.as_deref(),
+                slug.as_deref(),
+                name.as_deref(),
+                admin_key.as_deref(),
+                &app_cfg,
+            )?;
+        }
         Some(Commands::List { json, global }) => {
             let scope = if global {
                 Scope::Global
@@ -76,7 +106,7 @@ fn main() -> anyhow::Result<()> {
             } else {
                 Scope::Project
             };
-            commands::check::run(scope)?;
+            commands::check::run(scope, &app_cfg)?;
         }
         Some(Commands::Update { skill, global }) => {
             let scope = if global {
@@ -97,8 +127,15 @@ fn main() -> anyhow::Result<()> {
             lang,
             mode,
             hub_url,
+            hub_token,
         }) => {
-            commands::config::run(show, lang.as_deref(), mode.as_deref(), hub_url.as_deref())?;
+            commands::config::run(
+                show,
+                lang.as_deref(),
+                mode.as_deref(),
+                hub_url.as_deref(),
+                hub_token.as_deref(),
+            )?;
         }
         None => {
             output::show_banner();

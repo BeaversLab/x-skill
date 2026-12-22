@@ -24,9 +24,12 @@ pub struct AppConfig {
     pub default_mode: Option<InstallMode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub default_agents: Vec<String>,
-    /// Reserved for Step 2: self-hosted private Skill Hub URL (e.g. x-skill-site).
+    /// Self-hosted or public Skill Hub URL (e.g. x-skill-site).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_url: Option<String>,
+    /// Optional Personal Access Token for authenticated Skill Hub access (enterprise SSO / user mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_token: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_agents: Vec<CustomAgentConfig>,
 }
@@ -109,6 +112,36 @@ pub fn normalize_lang(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// Resolve configured Hub URL (`X_SKILL_HUB_URL` env var overrides `config.json`).
+pub fn resolve_hub_url(cfg: &AppConfig) -> Option<String> {
+    if let Ok(env_url) = std::env::var("X_SKILL_HUB_URL") {
+        let trimmed = env_url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    cfg.hub_url
+        .as_deref()
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// Resolve optional Hub Bearer token (`X_SKILL_HUB_TOKEN` env var overrides `config.json`).
+pub fn resolve_hub_token(cfg: &AppConfig) -> Option<String> {
+    if let Ok(env_tok) = std::env::var("X_SKILL_HUB_TOKEN") {
+        let trimmed = env_tok.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    cfg.hub_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
 /// Expand leading `~/` in user-configured paths.
 pub fn expand_tilde(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
@@ -140,6 +173,7 @@ mod tests {
             default_mode: Some(InstallMode::Symlink),
             default_agents: vec!["claude-code".into(), "cursor".into()],
             hub_url: Some("https://skills.internal.corp".into()),
+            hub_token: Some("pat_test_123".into()),
             custom_agents: vec![CustomAgentConfig {
                 id: "corp-agent".into(),
                 display_name: "Corp Agent".into(),

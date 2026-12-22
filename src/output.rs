@@ -17,6 +17,16 @@ pub fn show_banner() {
         t!("banner_add")
     );
     println!(
+        "  {}     {}  x-skill find [query]",
+        style("find").green().bold(),
+        t!("banner_find")
+    );
+    println!(
+        "  {}  {}  x-skill publish [dir]",
+        style("publish").green().bold(),
+        t!("banner_publish")
+    );
+    println!(
         "  {}     {}  x-skill list [-g] [--json]",
         style("list").green().bold(),
         t!("banner_list")

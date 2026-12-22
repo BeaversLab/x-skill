@@ -10,6 +10,7 @@ pub fn run(
     lang: Option<&str>,
     mode: Option<&str>,
     hub_url: Option<&str>,
+    hub_token: Option<&str>,
 ) -> anyhow::Result<()> {
     let mut cfg = load_config();
 
@@ -18,7 +19,7 @@ pub fn run(
         return Ok(());
     }
 
-    let has_flags = lang.is_some() || mode.is_some() || hub_url.is_some();
+    let has_flags = lang.is_some() || mode.is_some() || hub_url.is_some() || hub_token.is_some();
 
     if has_flags {
         if let Some(l) = lang {
@@ -46,6 +47,15 @@ pub fn run(
             }
         }
 
+        if let Some(tok) = hub_token {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() {
+                cfg.hub_token = None;
+            } else {
+                cfg.hub_token = Some(trimmed.to_string());
+            }
+        }
+
         save_config(&cfg)?;
         cliclack::log::success(
             t!("config_saved", "path" => crate::config::config_path().display()),
@@ -53,7 +63,6 @@ pub fn run(
         return Ok(());
     }
 
-    // Interactive configuration
     if !prompts::is_interactive() {
         println!("{}", serde_json::to_string_pretty(&cfg)?);
         return Ok(());

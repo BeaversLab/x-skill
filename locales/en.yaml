@@ -3,7 +3,9 @@
 # --- Banner (output.rs) ---
 banner_tagline: "Private-first local manager for AI agent skills"
 banner_usage: "Usage:"
-banner_add: "Install skills from local path or Git"
+banner_add: "Install skills from local path, Git, or Hub"
+banner_find: "Search skills in configured Skill Hub"
+banner_publish: "Publish local skill package to Hub"
 banner_list: "List installed skills"
 banner_remove: "Remove installed skills"
 banner_check: "Check for updates"
@@ -94,3 +96,16 @@ created: "Created {path}"
 # --- Config (config.rs) ---
 config_mode_prompt: "Default installation method"
 config_saved: "Configuration saved to {path}"
+
+# --- Skill Hub (find.rs, publish.rs, add.rs) ---
+hub_searching: "Searching Skill Hub ({hub})..."
+hub_search_failed: "Skill Hub search failed"
+hub_no_results: "No matching skills found."
+hub_results_found: "Found {count} matching skill(s) ({method})"
+hub_downloading: "Downloading hub:{slug} from {hub}..."
+hub_download_complete: "Package downloaded and verified"
+hub_download_failed: "Failed to download skill package"
+hub_publishing: "Publishing skill package to {hub}..."
+hub_publish_success: "Published {slug} to Skill Hub"
+hub_publish_failed: "Failed to publish skill package"
+hub_install_hint: "Install with:"

@@ -69,10 +69,17 @@ x-skill remove my-skill -a claude-code
 # 创建新的 SKILL.md 模板
 x-skill init my-skill
 
-# 查看或修改配置（语言、默认模式、私有 Hub 地址）
+# 查看或修改配置（语言、默认模式、私有/公网 Hub 地址与 Token）
 x-skill config
 x-skill config --lang zh
+x-skill config --hub-url https://hub.internal.corp
+x-skill config --hub-token <pat>
 x-skill config --show
+
+# 在已配置的 Skill Hub 中搜索、安装与发布托管技能包
+x-skill find "代码审查" --risk safe,low
+x-skill add hub:code-review -a claude-code cursor
+x-skill publish ./my-skill --admin-key $X_SKILL_ADMIN_KEY
 ```
 
 ## 配置文件与 Lock 文件
@@ -108,6 +115,9 @@ x-skill config --show
 |------|------|
 | `X_SKILL_LANG` | 强制指定界面语言（`zh` / `en`） |
 | `X_SKILL_HOME` | 自定义配置与全局 Lock 存储目录（默认 `~/.x-skill`） |
+| `X_SKILL_HUB_URL` | 覆盖 Skill Hub 地址（优先级高于 `config.json`） |
+| `X_SKILL_HUB_TOKEN` | 覆盖 Skill Hub Bearer Token / PAT |
+| `X_SKILL_ADMIN_KEY` | `x-skill publish` 使用的 Hub 管理员密钥 |
 | `GITHUB_TOKEN` / `GH_TOKEN` | 访问私有 GitHub HTTPS 仓库时注入认证 Token |
 | `INSTALL_INTERNAL_SKILLS` | 设为 `1` 或 `true` 以包含 `metadata.internal: true` 的技能 |
 | `CODEX_HOME` | 自定义 Codex 配置目录 |

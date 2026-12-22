@@ -30,6 +30,7 @@ cargo clippy -- -D warnings
 | `agents.rs` | Data-driven built-in agent table (41 agents) merged with user `custom_agents` |
 | `source_parser.rs` | Parses local paths, GitHub/GitLab shorthand & tree URLs, self-hosted GitLab, SSH, and generic Git URLs |
 | `git.rs` | System `git` CLI wrapper with timeout, RAII `ClonedRepo` (`TempDir`), `rev-parse HEAD`, and `git ls-remote` |
+| `hub.rs` | Sync `ureq` + `.tar.gz` client for self-hosted/public `x-skill-site` Hub (`search`, `get_skill`, `download_package` with SHA-256 verification, `publish_package`, optional `Bearer` token) |
 | `frontmatter.rs` | LF/CRLF-safe YAML frontmatter parser for `SKILL.md` |
 | `skills.rs` | Skill discovery, relative file inventory, and deterministic SHA-256 content hashing |
 | `installer.rs` | Unified Canonical Store (`.agents/skills`) + Target distribution (relative project symlinks, absolute global symlinks, safe symlink/dir removal) |

@@ -34,6 +34,24 @@ pub fn parse_source(input: &str) -> Result<ParsedSource, XSkillError> {
         return Err(XSkillError::InvalidSource(input.to_string()));
     }
 
+    // 0. hub:<slug> hosted skill package from configured Skill Hub
+    if let Some(slug) = input.strip_prefix("hub:") {
+        let slug = slug.trim();
+        if slug.is_empty()
+            || slug.contains('/')
+            || slug.contains('\\')
+            || slug.contains("..")
+            || slug.chars().any(char::is_whitespace)
+        {
+            return Err(XSkillError::InvalidSource(input.to_string()));
+        }
+        return Ok(ParsedSource {
+            source_type: SourceType::Hub,
+            url: slug.to_string(),
+            ..Default::default()
+        });
+    }
+
     // 1. github: prefix
     if let Some(caps) = RE_GITHUB_PREFIX.captures(input) {
         return parse_source(caps.get(1).unwrap().as_str());
@@ -239,6 +257,7 @@ pub fn display_source(parsed: &ParsedSource) -> String {
             .map(|s| s.trim_end_matches(".git").to_string())
             .unwrap_or_else(|| parsed.url.clone()),
         SourceType::Gitlab | SourceType::Git => parsed.url.clone(),
+        SourceType::Hub => format!("hub:{}", parsed.url),
     }
 }
 
@@ -315,5 +334,17 @@ mod tests {
         assert!(parse_source("owner/repo/../../etc/passwd").is_err());
         assert!(parse_source("not-a-valid-source").is_err());
         assert!(parse_source("").is_err());
+    }
+
+    #[test]
+    fn test_hub_source_parsing() {
+        let p = parse_source("hub:code-review").unwrap();
+        assert_eq!(p.source_type, SourceType::Hub);
+        assert_eq!(p.url, "code-review");
+        assert_eq!(display_source(&p), "hub:code-review");
+
+        assert!(parse_source("hub:").is_err());
+        assert!(parse_source("hub:../evil").is_err());
+        assert!(parse_source("hub:a/b").is_err());
     }
 }

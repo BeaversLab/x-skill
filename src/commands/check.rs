@@ -1,4 +1,6 @@
+use crate::config::AppConfig;
 use crate::git;
+use crate::hub::HubClient;
 use crate::lock;
 use crate::output;
 use crate::skills::compute_dir_hash;
@@ -8,7 +10,7 @@ use console::style;
 use std::collections::HashMap;
 use std::path::Path;
 
-pub fn run(scope: Scope) -> anyhow::Result<()> {
+pub fn run(scope: Scope, cfg: &AppConfig) -> anyhow::Result<()> {
     output::show_logo();
     println!();
 
@@ -28,6 +30,7 @@ pub fn run(scope: Scope) -> anyhow::Result<()> {
     // Cache `git ls-remote` results per (url, ref_branch) so monorepos are queried only once.
     let mut remote_cache: HashMap<(String, Option<String>), Result<Option<String>, String>> =
         HashMap::new();
+    let hub_client = HubClient::from_config(cfg).ok();
 
     let mut updates_available = 0usize;
     let mut errors = 0usize;
@@ -50,6 +53,39 @@ pub fn run(scope: Scope) -> anyhow::Result<()> {
                         } else {
                             cliclack::log::success(t!("up_to_date", "name" => style(key).dim()))?;
                         }
+                    }
+                    Err(e) => {
+                        errors += 1;
+                        cliclack::log::error(t!("check_error", "name" => key, "error" => e))?;
+                    }
+                }
+            }
+            SourceType::Hub => {
+                let Some(ref hub) = hub_client else {
+                    errors += 1;
+                    cliclack::log::error(
+                        t!("check_error", "name" => key, "error" => crate::error::XSkillError::HubNotConfigured),
+                    )?;
+                    continue;
+                };
+                match hub.get_skill(&entry.url) {
+                    Ok(detail) if !detail.content_hash.is_empty() => {
+                        if detail.content_hash != entry.content_hash {
+                            updates_available += 1;
+                            cliclack::log::info(t!(
+                                "has_updates_sha",
+                                "name" => style(key).bold(),
+                                "old" => style(short_sha(&entry.content_hash)).dim(),
+                                "new" => style(short_sha(&detail.content_hash)).green()
+                            ))?;
+                        } else {
+                            cliclack::log::success(t!("up_to_date", "name" => style(key).dim()))?;
+                        }
+                    }
+                    Ok(_) => {
+                        cliclack::log::warning(
+                            t!("cannot_determine_version", "name" => style(key).dim()),
+                        )?;
                     }
                     Err(e) => {
                         errors += 1;
