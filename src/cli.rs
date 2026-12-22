@@ -94,6 +94,32 @@ pub enum Commands {
         admin_key: Option<String>,
     },
 
+    /// Attach or update curated showcase metadata and demo images for a Hub skill
+    Curate {
+        /// Target skill slug on the Skill Hub
+        slug: String,
+
+        /// Path to showcase YAML or JSON file (verified agents, author notes, examples)
+        #[arg(long)]
+        showcase: Option<String>,
+
+        /// Path to demo/preview image (.png, .jpg, .webp, .gif)
+        #[arg(long)]
+        image: Option<String>,
+
+        /// Chinese caption for uploaded image
+        #[arg(long)]
+        caption_zh: Option<String>,
+
+        /// English caption for uploaded image
+        #[arg(long)]
+        caption_en: Option<String>,
+
+        /// Hub Admin API key (or set X_SKILL_ADMIN_KEY)
+        #[arg(long)]
+        admin_key: Option<String>,
+    },
+
     /// List installed skills
     #[command(visible_alias = "ls")]
     List {

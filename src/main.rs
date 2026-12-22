@@ -79,6 +79,24 @@ fn main() -> anyhow::Result<()> {
                 &app_cfg,
             )?;
         }
+        Some(Commands::Curate {
+            slug,
+            showcase,
+            image,
+            caption_zh,
+            caption_en,
+            admin_key,
+        }) => {
+            commands::curate::run(
+                &slug,
+                showcase.as_deref(),
+                image.as_deref(),
+                caption_zh.as_deref(),
+                caption_en.as_deref(),
+                admin_key.as_deref(),
+                &app_cfg,
+            )?;
+        }
         Some(Commands::List { json, global }) => {
             let scope = if global {
                 Scope::Global

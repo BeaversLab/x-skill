@@ -28,6 +28,7 @@ pub enum SourceType {
     #[default]
     Git,
     Hub,
+    HubCollection,
 }
 
 /// Result of parsing a user-supplied source string.

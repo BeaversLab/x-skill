@@ -23,6 +23,11 @@ pub fn run(source: &str, opts: &AddOptions, cfg: &AppConfig) -> anyhow::Result<(
     let project_root = std::env::current_dir()?;
     let parsed = source_parser::parse_source(source)?;
 
+    // Skill Suite / Collection installation (`x-skill add hub:collection/<slug>`)
+    if parsed.source_type == SourceType::HubCollection {
+        return install_collection(&parsed.url, opts, cfg);
+    }
+
     // Resolve source directory (RAII guards guarantee temp dir cleanup on all exit paths)
     let (skills_root, commit_sha, _cloned_guard, _hub_guard) = match parsed.source_type {
         SourceType::Local => {
@@ -402,4 +407,56 @@ fn select_agents<'a>(
         .iter()
         .filter(|a| selected_ids.contains(&a.id))
         .collect())
+}
+
+fn install_collection(slug: &str, opts: &AddOptions, cfg: &AppConfig) -> anyhow::Result<()> {
+    let hub = HubClient::from_config(cfg)?;
+    let spinner = cliclack::spinner();
+    spinner.start(t!("hub_fetching_collection", "slug" => slug));
+    let coll = match hub.get_collection(slug) {
+        Ok(c) => {
+            spinner.stop(t!(
+                "hub_collection_found",
+                "slug" => &c.slug,
+                "count" => c.skills.len()
+            ));
+            c
+        }
+        Err(e) => {
+            spinner.error(t!("hub_download_failed"));
+            return Err(e);
+        }
+    };
+
+    if coll.skills.is_empty() {
+        cliclack::log::warning(t!("no_skills_found"))?;
+        return Ok(());
+    }
+
+    if opts.list_only {
+        println!();
+        for item in &coll.skills {
+            println!(
+                "  {}. {} ({})",
+                item.position,
+                style(&item.skill.name).bold(),
+                style(&item.skill.slug).dim()
+            );
+        }
+        return Ok(());
+    }
+
+    let mut child_opts = opts.clone();
+    child_opts.yes = true;
+
+    for item in &coll.skills {
+        let member_source = if item.skill.has_package || item.skill.source_type == "hosted" {
+            format!("hub:{}", item.skill.slug)
+        } else {
+            item.skill.source.clone()
+        };
+        run(&member_source, &child_opts, cfg)?;
+    }
+
+    Ok(())
 }

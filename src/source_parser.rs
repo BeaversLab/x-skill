@@ -34,9 +34,26 @@ pub fn parse_source(input: &str) -> Result<ParsedSource, XSkillError> {
         return Err(XSkillError::InvalidSource(input.to_string()));
     }
 
-    // 0. hub:<slug> hosted skill package from configured Skill Hub
-    if let Some(slug) = input.strip_prefix("hub:") {
-        let slug = slug.trim();
+    // 0. hub:collection/<slug> or hub:<slug> from configured Skill Hub
+    if let Some(rest) = input.strip_prefix("hub:") {
+        let rest = rest.trim();
+        if let Some(coll_slug) = rest.strip_prefix("collection/") {
+            let coll_slug = coll_slug.trim();
+            if coll_slug.is_empty()
+                || coll_slug.contains('/')
+                || coll_slug.contains('\\')
+                || coll_slug.contains("..")
+                || coll_slug.chars().any(char::is_whitespace)
+            {
+                return Err(XSkillError::InvalidSource(input.to_string()));
+            }
+            return Ok(ParsedSource {
+                source_type: SourceType::HubCollection,
+                url: coll_slug.to_string(),
+                ..Default::default()
+            });
+        }
+        let slug = rest;
         if slug.is_empty()
             || slug.contains('/')
             || slug.contains('\\')
@@ -258,6 +275,7 @@ pub fn display_source(parsed: &ParsedSource) -> String {
             .unwrap_or_else(|| parsed.url.clone()),
         SourceType::Gitlab | SourceType::Git => parsed.url.clone(),
         SourceType::Hub => format!("hub:{}", parsed.url),
+        SourceType::HubCollection => format!("hub:collection/{}", parsed.url),
     }
 }
 
@@ -343,7 +361,13 @@ mod tests {
         assert_eq!(p.url, "code-review");
         assert_eq!(display_source(&p), "hub:code-review");
 
+        let c = parse_source("hub:collection/ask-matt").unwrap();
+        assert_eq!(c.source_type, SourceType::HubCollection);
+        assert_eq!(c.url, "ask-matt");
+        assert_eq!(display_source(&c), "hub:collection/ask-matt");
+
         assert!(parse_source("hub:").is_err());
+        assert!(parse_source("hub:collection/").is_err());
         assert!(parse_source("hub:../evil").is_err());
         assert!(parse_source("hub:a/b").is_err());
     }

@@ -76,6 +76,28 @@ pub struct PublishResponse {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubCollectionSkillItem {
+    #[serde(default)]
+    pub position: i32,
+    #[serde(default)]
+    pub role_zh: String,
+    #[serde(default)]
+    pub role_en: String,
+    pub skill: HubSkillSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubCollection {
+    pub slug: String,
+    #[serde(default)]
+    pub name_zh: String,
+    #[serde(default)]
+    pub name_en: String,
+    #[serde(default)]
+    pub skills: Vec<HubCollectionSkillItem>,
+}
+
 /// An unpacked hosted skill package backed by an RAII `TempDir`.
 pub struct DownloadedPackage {
     _temp: tempfile::TempDir,
@@ -258,6 +280,99 @@ impl HubClient {
             .into_json()
             .map_err(|e| XSkillError::HubRequest(format!("invalid publish response JSON: {e}")))?;
         Ok(parsed)
+    }
+
+    pub fn get_collection(&self, slug: &str) -> anyhow::Result<HubCollection> {
+        let url = format!("{}/api/collections/{}", self.base_url, percent_encode(slug));
+        let req = self.apply_auth(self.agent.get(&url));
+        let resp = map_ureq_err(req.call())?;
+        let coll: HubCollection = resp.into_json().map_err(|e| {
+            XSkillError::HubRequest(format!("invalid collection response JSON: {e}"))
+        })?;
+        Ok(coll)
+    }
+
+    /// Upload a curated showcase overlay (YAML or JSON) for any skill (hosted or external Git).
+    pub fn update_showcase(
+        &self,
+        slug: &str,
+        content: &[u8],
+        is_yaml: bool,
+        admin_key: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let url = format!(
+            "{}/api/admin/skills/{}/showcase",
+            self.base_url,
+            percent_encode(slug)
+        );
+        let ct = if is_yaml {
+            "application/yaml"
+        } else {
+            "application/json"
+        };
+        let mut req = self
+            .apply_auth(self.agent.put(&url))
+            .set("Content-Type", ct);
+        if let Some(key) = admin_key.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.set("X-Admin-Key", key);
+        }
+        let _ = map_ureq_err(req.send_bytes(content))?;
+        Ok(())
+    }
+
+    /// Upload a demo/preview image and attach it to a skill's curated showcase.
+    pub fn upload_media(
+        &self,
+        slug: &str,
+        image_path: &Path,
+        caption_zh: Option<&str>,
+        caption_en: Option<&str>,
+        admin_key: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let image_bytes = fs::read(image_path)?;
+        let filename = image_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("demo.png");
+
+        let boundary = "----xskillMediaBoundary9KA2";
+        let mut body = Vec::new();
+        if let Some(c) = caption_zh.map(str::trim).filter(|s| !s.is_empty()) {
+            append_form_field(&mut body, boundary, "caption_zh", c);
+        }
+        if let Some(c) = caption_en.map(str::trim).filter(|s| !s.is_empty()) {
+            append_form_field(&mut body, boundary, "caption_en", c);
+        }
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!(
+                "Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\
+                 Content-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&image_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let url = format!(
+            "{}/api/admin/skills/{}/media",
+            self.base_url,
+            percent_encode(slug)
+        );
+        let mut req = self.apply_auth(self.agent.post(&url)).set(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={boundary}"),
+        );
+        if let Some(key) = admin_key.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.set("X-Admin-Key", key);
+        }
+        let resp = map_ureq_err(req.send_bytes(&body))?;
+        let val: serde_json::Value = resp.into_json()?;
+        Ok(val
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or(filename)
+            .to_string())
     }
 }
 
