@@ -108,6 +108,8 @@ fn main() -> anyhow::Result<()> {
         Some(Commands::Remove {
             skill,
             agent,
+            all,
+            source,
             global,
             yes,
         }) => {
@@ -116,7 +118,15 @@ fn main() -> anyhow::Result<()> {
             } else {
                 Scope::Project
             };
-            commands::remove::run(skill.as_deref(), agent.as_deref(), scope, yes, &app_cfg)?;
+            commands::remove::run(
+                skill.as_deref(),
+                agent.as_deref(),
+                all,
+                source.as_deref(),
+                scope,
+                yes,
+                &app_cfg,
+            )?;
         }
         Some(Commands::Check { global }) => {
             let scope = if global {

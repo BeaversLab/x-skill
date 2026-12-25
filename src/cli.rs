@@ -142,6 +142,14 @@ pub enum Commands {
         #[arg(short, long)]
         agent: Option<String>,
 
+        /// Remove every installed skill in this scope
+        #[arg(long, conflicts_with_all = ["skill", "source"])]
+        all: bool,
+
+        /// Only remove skills whose recorded source matches this URL, shorthand, or hub slug
+        #[arg(long, conflicts_with = "skill")]
+        source: Option<String>,
+
         /// Remove from user-global scope
         #[arg(short, long)]
         global: bool,

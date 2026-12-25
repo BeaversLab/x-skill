@@ -19,6 +19,8 @@ use std::path::Path;
 pub fn run(
     skill: Option<&str>,
     agent_filter: Option<&str>,
+    remove_all: bool,
+    source_filter: Option<&str>,
     scope: Scope,
     yes: bool,
     cfg: &AppConfig,
@@ -55,6 +57,23 @@ pub fn run(
             return Err(XSkillError::SkillNotFound(name.to_string()).into());
         }
         vec![sanitized]
+    } else if let Some(src) = source_filter {
+        let matched = match_source_keys(&current_lock, src);
+        if matched.is_empty() {
+            cliclack::log::warning(t!("no_skills_match_source", "source" => src))?;
+            return Ok(());
+        }
+        if !yes && !prompts::is_interactive() {
+            print_batch_needs_yes(&matched)?;
+            return Ok(());
+        }
+        matched
+    } else if remove_all {
+        if !yes && !prompts::is_interactive() {
+            print_batch_needs_yes(&installed_keys.iter().cloned().collect::<Vec<_>>())?;
+            return Ok(());
+        }
+        installed_keys.iter().cloned().collect()
     } else if yes {
         installed_keys.iter().cloned().collect()
     } else if prompts::is_interactive() {
@@ -206,6 +225,50 @@ pub fn run(
     ))?;
 
     Ok(())
+}
+
+fn print_batch_needs_yes(keys: &[String]) -> anyhow::Result<()> {
+    println!("  {}:", t!("installed_skills"));
+    for (i, key) in keys.iter().enumerate() {
+        println!("  {} {}", style(format!("{}.", i + 1)).dim(), key);
+    }
+    println!("\n  {}", t!("batch_remove_requires_yes"));
+    Ok(())
+}
+
+/// Normalize a source string for comparison: lowercase, trim, strip
+/// trailing slashes and a trailing `.git` suffix.
+fn normalize_source(s: &str) -> String {
+    let mut n = s.trim().to_lowercase();
+    while n.ends_with('/') {
+        n.pop();
+    }
+    if let Some(stripped) = n.strip_suffix(".git") {
+        n = stripped.to_string();
+    }
+    n
+}
+
+/// Return lock-file skill keys whose recorded source/url matches the
+/// given source string (exact or substring, in either direction).
+fn match_source_keys(lock_file: &crate::types::LockFile, source: &str) -> Vec<String> {
+    let needle = normalize_source(source);
+    let mut keys: Vec<String> = lock_file
+        .skills
+        .iter()
+        .filter(|(_, entry)| {
+            let s = normalize_source(&entry.source);
+            let u = normalize_source(&entry.url);
+            s.contains(&needle)
+                || u.contains(&needle)
+                || (!s.is_empty() && needle.contains(&s))
+                || (!u.is_empty() && needle.contains(&u))
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
 }
 
 fn collect_installed_keys(

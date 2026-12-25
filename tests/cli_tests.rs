@@ -230,6 +230,90 @@ fn test_local_add_list_remove_and_scope_isolation() {
 }
 
 #[test]
+fn test_remove_all_and_source_filter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cfg_home = home.join(".x-skill");
+    let project = tmp.path().join("project");
+    let src_a = tmp.path().join("src-a/repo-one");
+    let src_b = tmp.path().join("src-b/repo-two");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    create_skill_dir(&src_a, "skill-one", "From repo one", "# One");
+    create_skill_dir(&src_b, "skill-two", "From repo two", "# Two");
+
+    // Install two sources into project scope for claude-code
+    for src in [&src_a, &src_b] {
+        x_skill(&home, &cfg_home)
+            .args(["add", &src.to_string_lossy(), "-a", "claude-code", "-y"])
+            .current_dir(&project)
+            .assert()
+            .success();
+    }
+    assert!(project.join(".agents/skills/skill-one/SKILL.md").is_file());
+    assert!(project.join(".agents/skills/skill-two/SKILL.md").is_file());
+
+    // --all in non-interactive mode without -y refuses and lists instead
+    x_skill(&home, &cfg_home)
+        .args(["remove", "--all"])
+        .current_dir(&project)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("-y"));
+    assert!(project.join("skills-lock.json").is_file());
+
+    // --source removes only skills from the matching source
+    x_skill(&home, &cfg_home)
+        .args(["remove", "--source", &src_a.to_string_lossy(), "-y"])
+        .current_dir(&project)
+        .assert()
+        .success();
+    assert!(!project.join(".agents/skills/skill-one").exists());
+    assert!(project.join(".agents/skills/skill-two/SKILL.md").is_file());
+
+    // Source filter also matches a bare shorthand (substring, case-insensitive)
+    x_skill(&home, &cfg_home)
+        .args(["remove", "--source", "REPO-TWO", "-y"])
+        .current_dir(&project)
+        .assert()
+        .success();
+    assert!(!project.join(".agents/skills/skill-two").exists());
+    let lock_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(project.join("skills-lock.json")).unwrap())
+            .unwrap();
+    assert_eq!(lock_json["skills"].as_object().map(|m| m.len()), Some(0));
+
+    // Unmatched source warns and exits cleanly
+    x_skill(&home, &cfg_home)
+        .args(["add", &src_a.to_string_lossy(), "-a", "claude-code", "-y"])
+        .current_dir(&project)
+        .assert()
+        .success();
+    x_skill(&home, &cfg_home)
+        .args(["remove", "--source", "does/not-exist", "-y"])
+        .current_dir(&project)
+        .assert()
+        .success()
+        .stderr(
+            predicate::str::contains("does/not-exist")
+                .or(predicate::str::contains("No installed skills match")),
+        );
+    assert!(project.join(".agents/skills/skill-one").exists());
+
+    // --all -y wipes everything remaining in the scope
+    x_skill(&home, &cfg_home)
+        .args(["remove", "--all", "-y"])
+        .current_dir(&project)
+        .assert()
+        .success();
+    assert!(!project.join(".agents/skills/skill-one").exists());
+    let lock_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(project.join("skills-lock.json")).unwrap())
+            .unwrap();
+    assert_eq!(lock_json["skills"].as_object().map(|m| m.len()), Some(0));
+}
+
+#[test]
 fn test_git_full_lifecycle_add_check_update_install() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
