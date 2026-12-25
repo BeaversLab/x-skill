@@ -19,6 +19,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          CARGO_VER=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "x-skill") | .version')
+          if [ "$TAG_VER" != "$CARGO_VER" ]; then
+            echo "::error::Tag v$TAG_VER does not match Cargo.toml version $CARGO_VER — bump Cargo.toml before tagging."
+            exit 1
+          fi
+          echo "Version check passed: v$TAG_VER == Cargo.toml $CARGO_VER"
       - run: cargo fmt --check
       - run: cargo clippy -- -D warnings
       - run: cargo test
